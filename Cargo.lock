@@ -6169,6 +6169,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serial_test",
+ "stacker",
  "tempfile",
  "testcontainers-modules",
  "tokio",
