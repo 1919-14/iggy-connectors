@@ -230,13 +230,49 @@ The configured base URL may contain a query string, which is preserved when `sou
 
 `storage = "http"` with a missing or invalid `url` is a fatal startup error. With the HTTP backend, any state-load failure other than a clean `404` while starting an enabled source also fails startup: the store is unhealthy, and treating the failure as "no state" would silently rewind the source.
 
+A source whose checkpoint save failed is listed as `error` until a later save
+succeeds, also the save of a batch without messages, or until an acknowledged
+batch sends messages without state, even while saves of other batches still
+fail. So `running` alone does not confirm that a checkpoint was saved. An error
+from a failed send clears only with a batch whose messages went out, since a
+batch without messages never reaches Iggy, and a failed checkpoint save after it
+does not change that. An exactly-once source that cannot save its producer
+before a send names the state storage in `last_error`, as nothing was sent.
+
 ### HTTP backend semantics
 
 - Every read uses the configured `load_method` and remembers the returned `ETag`. Every write uses the configured `save_method` and is conditional: `If-Match: <etag>` when a version is tracked, `If-None-Match: *` for the first-ever write. There is no unconditional overwrite path.
-- Every write carries an `Idempotency-Key` header, minted once per logical save and reused byte-identically across that save's retries, so a server that committed a write but lost the response can replay the original outcome instead of failing the retry with a spurious `412`.
+- Every write carries an `Idempotency-Key` header, minted once per logical save and reused byte-identically across that save's retries, so a server that committed a write but lost the response can replay the original outcome instead of failing the retry with a spurious `412`. Only a save that the recovery of a `412` or `409` below still could not settle when its wait budget ends goes out once more under a new key.
 - State is sent and returned as opaque bytes. The SDK provides MessagePack helpers. Writes use the bytes unchanged with `Content-Type: application/octet-stream`. The runtime never converts connector state to JSON, so each source retains its own compact state schema.
-- `425`/`429`/`503`/`5xx`, timeouts and connect failures are retried with exponential backoff (honoring `Retry-After`, capped at `max_backoff`) and classified transient when exhausted: the batch is Nacked and the plugin re-polls.
-- `412`/`409` (version conflict), `401`/`403` (authorization lost) and protocol violations are permanent: the provider latches and every later save fails fast without touching the network, until the connector is restarted. A permanent error means another writer took over or this writer's authority was revoked - retrying cannot help and would mask the original error.
+- `408`/`425`/`429`/`5xx`, timeouts and connect failures are retried with exponential backoff (honoring `Retry-After`, capped at `max_backoff`) and classified transient when exhausted: the batch is Nacked and the plugin re-polls. `max_attempts` bounds the requests of one attempt. The recovery of a `412` or `409` below has a wait budget of its own, so one save can send more requests.
+- `412`/`409` (version conflict), `401`/`403` (authorization lost) and protocol violations are permanent: the provider latches and every later save fails fast without touching the network, until the connector is restarted. A permanent error means another writer took over or this writer's authority was revoked - retrying cannot help and would mask the original error. A failed load that a save runs first latches the same way.
+- A `412` or `409` that answers a repeat of a save whose earlier try reached the server without a final answer is not taken as a conflict at once, because that try may have stored the state or may still run at the server. A refused connection sends nothing and does not count as such a try.
+  The runtime loads the stored state and checks its version first. While it
+  still holds the version that the save expects, the save stays pending and is
+  repeated with the same key, so matching bytes under that version prove
+  nothing. Only a changed `ETag` whose state holds the bytes of the save
+  confirms it, and that `ETag` is tracked. Anything else latches. Another writer
+  that stored the very same bytes is taken for the earlier try. No repeat goes
+  out before the time that the `Retry-After` of the last refusal allows, capped
+  at `max_backoff`.
+- A save that is still pending when the source stops passes to the next instance
+  of the source, which repeats it with the same key before it loads the state. A
+  save that the server stores after the restart is therefore not taken for
+  another writer. Until the save settles, the load of the new instance fails:
+  with a transient error while the save may still run, and with a permanent
+  error when the server refuses the repeat for another reason than a version
+  conflict or the stored state cannot be read. Only a version conflict drops the
+  save, and the new instance then starts from the stored state. A latched
+  provider passes its pending save on too, unless the server confirmed that the
+  save was stored or can never be stored. A load that fails ends the restart
+  before the plugin opens: `POST /sources/{key}/restart` answers
+  `500 Internal Server Error` with `connector_start_failed` and the source is
+  listed as `error`. Restart it again once the save settled. If the state server
+  always refuses the pending save, for example with `413`, every connector
+  restart fails and the save never settles. Fix the refusal on the server before
+  retrying the restart, or restart the runtime process, which discards every
+  pending save.
+- After the runtime repeats a pending save before a batch and the server confirms it, a save of the same bytes after that batch is that same save, and the runtime sends no second write for it. A later batch writes again.
 - Durability is the server's durability. The runtime guarantees only that the checkpoint is not advanced (the batch is not Acked) unless the server confirmed the write.
 
 ### Implementing a state server
@@ -245,7 +281,7 @@ Any HTTP server can back the state endpoint if it meets this contract:
 
 1. The configured load method, `GET` by default, at `{url}/source_{key}` returns `200` + strong `ETag` + the stored bytes, or `404` if the key has never been written. If the value exists but cannot be served consistently yet, return `425` or `503` (optionally with `Retry-After`) - never `404`.
 2. The configured save method, `PUT` by default, at `{url}/source_{key}` must enforce `If-Match`/`If-None-Match` atomically against the stored version and return `412` on mismatch. Success responses (`200`/`201`/`204`) carry the new `ETag`. Requests without a conditional header may be rejected with `428 Precondition Required`.
-3. `Idempotency-Key`: remember each key's outcome for at least the client's retry horizon and replay it on repeats. Replays must not re-apply the write.
+3. `Idempotency-Key`: remember each key's outcome for at least the client's retry horizon and replay it on repeats. Replays must not re-apply the write. A repeat that arrives while the first request with its key still runs may get `409`, which the runtime repeats later with the same key.
 4. ETags are strong and change on every committed write. The runtime treats them as opaque strings: stored verbatim, sent back verbatim.
 5. Authentication is the server's business, transported via the configured static headers; failures are `401`/`403`. Treat `403` as authoritative revocation, not a transient state.
 
@@ -282,10 +318,10 @@ These limits apply:
 - All batches go to one partition. Balanced and messages-key partitioning are not available.
 - Each batch of the plugin goes to Iggy in one request. `batch_length` and `linger_time` do not apply.
 - The plugin must produce the same messages from the same state. The partition keeps the first copy.
-- If the plugin produces another message count, the partition refuses the batch as out of order, and the runtime moves to a new epoch and logs a warning. The unsaved batch can then land twice.
+- If the plugin produces another message count, the partition refuses the batch as out of order, and the runtime moves to a new epoch and logs a warning. The unsaved batch can then land twice. The batches acknowledged without state since the last save are unsaved too: if the runtime dies before the next save, a restart sends them again at the new epoch, and they land twice as well.
 - A partition drops a producer that sent no batch for 24 hours. Above 4096 producers, it drops the one idle the longest.
 - If the partition dropped the producer, the runtime moves to a new epoch. The unsaved batch can then land twice.
-- The partition keeps the last five batches of a producer. If the plugin returns no state for more than five batches in a row, a restart can write those batches twice.
+- The partition keeps the last five batches of a producer, so a restart writes the unsaved batches once only while there are at most five. A batch whose save did not complete counts as unsaved. If the plugin returns no state for more than four batches in a row, a crash before the save of the next batch completes can write all of them twice.
 - If you change `partition_id`, the unsaved batch can land twice.
 - Give the topic `persisted` durability. With `replicated`, a quorum of nodes that crash at the same time can lose acknowledged batches.
 - The record starts with the bytes `\0IGGYEO\x01`. Plugin state that starts with these bytes is not supported.
@@ -319,9 +355,10 @@ plugin closed. The wait has no limit, because the runtime cannot interrupt a
 plugin call, and a plugin closed before it would refuse the batch that the task
 still holds. While it waits the sink is listed as `stopping`, and the runtime
 logs a warning each time the longest shutdown of its consumers passes, about 70
-seconds with the default `max_wait`. Sources stop first one by one, then all
-sinks stop at the same time. Give an orchestrator a grace period that covers the
-whole stop: sequential source stops, the slowest sink's in-flight plugin call
+seconds with the default `max_wait`. All sinks and sources stop at the same time
+during shutdown. Give an orchestrator a grace period that covers the whole stop:
+the slowest connector's full teardown, whether a source's in-flight send or
+state save with its retries and plugin close, or a sink's in-flight plugin call
 (such as a slow delivery with its retries), its final flush, its final offset
 stores (up to one 30-second deadline), its consumer shutdown (about 70 seconds
 with the default `max_wait`), and its plugin close. At most once, the consumer
@@ -332,6 +369,25 @@ outlast the 70-second warning interval. Allow 30 seconds more for each partition
 that an at-most-once sink consumes. A SIGKILL before that completes leaves
 at-most-once consumers without their offset rewind and skips messages they
 already read.
+
+A source stop first removes the sender of the source, and the runtime takes
+batches from the plugin until then. A batch that the plugin hands over after
+that is refused, and the plugin gets a NACK for it, since nothing sent it. The
+stop then waits until the forwarding task has sent the batches it took, tried to
+save their state and handed the plugin the ACK or NACK of each, and only then
+closes the plugin, so the plugin gets the real result of the batch in flight. A
+save that fails does not hold the stop, so `stopped` does not mean that the
+checkpoint of the last batch was saved: the plugin got a NACK for that batch,
+and the next instance starts from the last saved state. The wait has no limit
+either, because a send or a state save that is cut off can still change the
+topic or the state after the next instance started. While it waits the source is
+listed as `stopping`, and the runtime logs a warning every 5 seconds. At startup
+the runtime opens plugins one at a time before the HTTP API starts, so a slow
+plugin delays startup of the API and the other connectors. On restarts, plugins
+open and close on the blocking pool so a slow plugin does not hold up the HTTP
+API or other connectors. A panic while the runtime forwards a batch of a source
+ends its forwarding. The source is then listed as `error`, with the panic in
+`last_error`, until it is restarted.
 
 With at-most-once delivery the reads have already stored the offsets of the
 messages that a consumer holds, and its shutdown moves them back. If that fails,

@@ -20,24 +20,28 @@ use crate::SourceApi;
 use crate::configs::connectors::{ConfigFormat, ConnectorsConfigProvider, SourceConfig};
 use crate::context::RuntimeContext;
 use crate::error::RuntimeError;
-use crate::manager::block_in_place_if_multi_thread;
 use crate::metrics::Metrics;
 use crate::plugin_instance::PluginInstanceGuard;
 use crate::source::{self, SourceSettings};
 use crate::state::StateStorage;
 use dashmap::DashMap;
 use dlopen2::wrapper::Container;
+use futures::future::join_all;
 use iggy::prelude::IggyClient;
 use iggy_connector_sdk::ConnectorState;
 use iggy_connector_sdk::api::{ConnectorError, ConnectorStatus};
 use std::collections::HashMap;
 use std::fmt;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::Mutex;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, spawn_blocking};
 use tracing::{error, info, warn};
+
+/// The time after which a stop logs that it still waits for the tasks of a source.
+const TASK_WAIT_BUDGET: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReport {
@@ -86,6 +90,7 @@ impl SourceManager {
         results
     }
 
+    #[cfg(test)]
     pub async fn update_status(
         &self,
         key: &str,
@@ -97,15 +102,65 @@ impl SourceManager {
         }
     }
 
-    pub async fn set_error(&self, key: &str, error_message: &str, metrics: Option<&Arc<Metrics>>) {
-        if let Some(source) = self.sources.get(key) {
-            source.lock().await.record_error(error_message, metrics);
+    /// Marks the instance `plugin_id` Running when its forwarding task starts, unless a stop or
+    /// an error came first.
+    pub async fn record_started(&self, key: &str, plugin_id: u32, metrics: Option<&Arc<Metrics>>) {
+        let Some(source) = self.get(key) else {
+            return;
+        };
+        let mut source = source.lock().await;
+        if source.info.id == plugin_id && source.info.status == ConnectorStatus::Starting {
+            source.apply_status(ConnectorStatus::Running, metrics);
         }
+    }
+
+    /// Marks the instance `plugin_id` Stopped when its forwarding task ran out of batches. A
+    /// stop in progress sets Stopped itself, and an error keeps its reason.
+    pub async fn record_drained(&self, key: &str, plugin_id: u32, metrics: Option<&Arc<Metrics>>) {
+        let Some(source) = self.get(key) else {
+            return;
+        };
+        let mut source = source.lock().await;
+        if source.info.id == plugin_id
+            && matches!(
+                source.info.status,
+                ConnectorStatus::Starting | ConnectorStatus::Running
+            )
+        {
+            source.apply_status(ConnectorStatus::Stopped, metrics);
+        }
+    }
+
+    /// Records an error of the instance `plugin_id`. An instance that stops or that a restart
+    /// replaced fails as expected, so its error is not recorded.
+    pub async fn set_error(
+        &self,
+        key: &str,
+        plugin_id: u32,
+        error_message: &str,
+        metrics: Option<&Arc<Metrics>>,
+    ) {
+        let Some(source) = self.get(key) else {
+            return;
+        };
+        let mut source = source.lock().await;
+        if source.is_current_instance(plugin_id) {
+            source.record_error(error_message, metrics);
+        }
+    }
+
+    /// Whether `plugin_id` is the instance of the source and it does not stop.
+    pub async fn is_current_instance(&self, key: &str, plugin_id: u32) -> bool {
+        let Some(source) = self.get(key) else {
+            return false;
+        };
+        source.lock().await.is_current_instance(plugin_id)
     }
 
     pub async fn report_unexpected_stop(
         &self,
         key: &str,
+        plugin_id: u32,
         error_message: &str,
         metrics: &Arc<Metrics>,
     ) -> StopReport {
@@ -113,10 +168,7 @@ impl SourceManager {
             return StopReport::Ignored;
         };
         let mut source = source.lock().await;
-        if matches!(
-            source.info.status,
-            ConnectorStatus::Stopping | ConnectorStatus::Stopped
-        ) {
+        if !source.is_current_instance(plugin_id) {
             return StopReport::Ignored;
         }
         let already_error = source.info.status == ConnectorStatus::Error;
@@ -128,24 +180,18 @@ impl SourceManager {
         }
     }
 
-    pub async fn recover_from_error(&self, key: &str, metrics: Option<&Arc<Metrics>>) {
+    pub async fn recover_from_error(
+        &self,
+        key: &str,
+        plugin_id: u32,
+        metrics: Option<&Arc<Metrics>>,
+    ) {
         if let Some(source) = self.sources.get(key) {
             let mut source = source.lock().await;
-            if source.info.status == ConnectorStatus::Error {
+            if source.info.id == plugin_id && source.info.status == ConnectorStatus::Error {
                 source.apply_status(ConnectorStatus::Running, metrics);
             }
         }
-    }
-
-    pub async fn is_stopping_or_stopped(&self, key: &str) -> bool {
-        let Some(source) = self.sources.get(key).map(|entry| entry.value().clone()) else {
-            return true;
-        };
-        let source = source.lock().await;
-        matches!(
-            source.info.status,
-            ConnectorStatus::Stopping | ConnectorStatus::Stopped
-        )
     }
 
     pub async fn stop_connector_with_guard(
@@ -177,11 +223,9 @@ impl SourceManager {
             .map(|e| e.value().clone())
             .ok_or_else(|| RuntimeError::SourceNotFound(key.to_string()))?;
 
-        self.update_status(key, ConnectorStatus::Stopping, Some(metrics))
-            .await;
-
         let (task_handles, plugin_id, instance, container) = {
             let mut details = details.lock().await;
+            details.apply_status(ConnectorStatus::Stopping, Some(metrics));
             (
                 std::mem::take(&mut details.handler_tasks),
                 details.info.id,
@@ -190,42 +234,25 @@ impl SourceManager {
             )
         };
 
-        // The result callback can race with close, so the forwarding loop
-        // treats callback failures during Stopping as expected shutdown.
-        if let (Some(instance), Some(container)) = (instance, &container) {
-            info!("Closing source connector with ID: {instance} for plugin: {key}");
-            let close_result =
-                block_in_place_if_multi_thread(|| (container.iggy_source_close)(instance));
-            if close_result == 0 {
-                info!("Closed source connector with ID: {instance} for plugin: {key}");
-            } else {
-                warn!(
-                    "Source connector with ID: {instance} for plugin: {key} did not close cleanly, iggy_source_close returned {close_result}"
-                );
-            }
+        // The plugin stays open until the forwarding task ends, so the batch in flight gets
+        // the result of its send and its save. Without the sender, the batches that the plugin
+        // polls meanwhile are refused, and the SDK rejects them, since nothing sent them.
+        // Sender removal takes the DashMap shard write lock, which waits while the plugin
+        // callback holds the read lock through deserialization, so run it off the async worker.
+        if let Err(error) = spawn_blocking(move || source::cleanup_sender(plugin_id)).await {
+            warn!(
+                "The sender cleanup of source connector with ID: {plugin_id} for plugin: {key} did not run to completion: {error}"
+            );
+        }
+        drain_handler_tasks(key, plugin_id, task_handles).await;
+        if let (Some(instance), Some(container)) = (instance, container) {
+            close_instance(container, instance, key).await;
         }
 
-        source::cleanup_sender(plugin_id);
-
-        for mut handle in task_handles {
-            if tokio::time::timeout(Duration::from_secs(5), &mut handle)
-                .await
-                .is_err()
-            {
-                warn!(
-                    "Timed out waiting for source task to finish (plugin_id: {plugin_id}); aborting to prevent stale collisions with the next start."
-                );
-                handle.abort();
-                let _cancelled = handle.await;
-            }
-        }
-
-        {
-            let mut details = details.lock().await;
-            details.info.status = ConnectorStatus::Stopped;
-            details.info.last_error = None;
-        }
-
+        details
+            .lock()
+            .await
+            .apply_status(ConnectorStatus::Stopped, Some(metrics));
         Ok(())
     }
 
@@ -261,14 +288,19 @@ impl SourceManager {
             .map_err(RuntimeError::ConnectorSdkError)?;
 
         let plugin_config = config.plugin_config.clone().unwrap_or_default();
-        block_in_place_if_multi_thread(|| {
-            source::init_source(
-                &container,
-                &plugin_config,
-                plugin_id,
-                stored.plugin.as_ref(),
-            )
-        })?;
+        let opening = Arc::clone(&container);
+        // On the blocking pool, because the SDK runs the plugin's `open` to its end under
+        // `block_on`. Moving `stored` in and returning it avoids cloning the checkpoint.
+        let stored = spawn_blocking(move || {
+            source::init_source(&opening, &plugin_config, plugin_id, stored.plugin.as_ref())?;
+            Ok::<_, RuntimeError>(stored)
+        })
+        .await
+        .map_err(|error| {
+            RuntimeError::TaskFailed(format!(
+                "the open of source connector with ID: {plugin_id} for plugin: {key} did not run to completion: {error}"
+            ))
+        })??;
         info!("Source connector with ID: {plugin_id} for plugin: {key} initialized successfully.");
         // Armed from here until the id is recorded below. `PluginInstanceGuard`
         // carries why that window strands the instance.
@@ -438,6 +470,43 @@ impl SourceManager {
     }
 }
 
+/// Waits for the tasks of the instance `plugin_id` with no time limit, since an abort would leave
+/// a send or a state save running that the next instance does not know about.
+async fn drain_handler_tasks(key: &str, plugin_id: u32, task_handles: Vec<JoinHandle<()>>) {
+    let mut drained = pin!(join_all(task_handles));
+    let mut waited = Duration::ZERO;
+    let ended = loop {
+        if let Ok(ended) = tokio::time::timeout(TASK_WAIT_BUDGET, &mut drained).await {
+            break ended;
+        }
+        waited = waited.saturating_add(TASK_WAIT_BUDGET);
+        warn!(
+            "Source connector with ID: {plugin_id} for plugin: {key} still waits for its handler tasks to finish after {waited:?}; the plugin closes once they end."
+        );
+    };
+    for error in ended.into_iter().filter_map(Result::err) {
+        warn!(
+            "A task of source connector with ID: {plugin_id} for plugin: {key} ended with {error}"
+        );
+    }
+}
+
+/// Closes the plugin instance `plugin_id` on the blocking pool, because the SDK runs the
+/// plugin's `close` to its end under `block_on`. The closure carries the container, which keeps
+/// the library mapped until the call returns.
+async fn close_instance(container: Arc<Container<SourceApi>>, plugin_id: u32, key: &str) {
+    info!("Closing source connector with ID: {plugin_id} for plugin: {key}");
+    match spawn_blocking(move || (container.iggy_source_close)(plugin_id)).await {
+        Ok(0) => info!("Closed source connector with ID: {plugin_id} for plugin: {key}"),
+        Ok(close_result) => warn!(
+            "Source connector with ID: {plugin_id} for plugin: {key} did not close cleanly, iggy_source_close returned {close_result}"
+        ),
+        Err(error) => warn!(
+            "The close of source connector with ID: {plugin_id} for plugin: {key} did not run to completion: {error}"
+        ),
+    }
+}
+
 async fn load_source_state_until_shutdown(
     key: &str,
     state_storage: &StateStorage,
@@ -493,6 +562,14 @@ pub struct SourceDetails {
 }
 
 impl SourceDetails {
+    const fn is_current_instance(&self, plugin_id: u32) -> bool {
+        self.info.id == plugin_id
+            && !matches!(
+                self.info.status,
+                ConnectorStatus::Stopping | ConnectorStatus::Stopped
+            )
+    }
+
     fn record_error(&mut self, message: &str, metrics: Option<&Arc<Metrics>>) {
         // Update the gauge before storing the error; `apply_status` clears old
         // error text only when entering Running or Stopped.
@@ -696,7 +773,7 @@ mod tests {
 
         assert_eq!(
             manager
-                .report_unexpected_stop("pg", "polling stopped", &metrics)
+                .report_unexpected_stop("pg", 1, "polling stopped", &metrics)
                 .await,
             StopReport::NewError
         );
@@ -717,12 +794,12 @@ mod tests {
             .update_status("pg", ConnectorStatus::Running, Some(&metrics))
             .await;
         manager
-            .set_error("pg", "batch rejected", Some(&metrics))
+            .set_error("pg", 1, "batch rejected", Some(&metrics))
             .await;
 
         assert_eq!(
             manager
-                .report_unexpected_stop("pg", "NACK limit reached", &metrics)
+                .report_unexpected_stop("pg", 1, "NACK limit reached", &metrics)
                 .await,
             StopReport::AlreadyError
         );
@@ -748,7 +825,7 @@ mod tests {
 
         assert_eq!(
             manager
-                .report_unexpected_stop("pg", "polling stopped", &metrics)
+                .report_unexpected_stop("pg", 1, "polling stopped", &metrics)
                 .await,
             StopReport::Ignored
         );
@@ -778,7 +855,7 @@ mod tests {
             .update_status("pg", ConnectorStatus::Running, Some(&metrics))
             .await;
         manager
-            .set_error("pg", "first batch failed", Some(&metrics))
+            .set_error("pg", 1, "first batch failed", Some(&metrics))
             .await;
         assert_eq!(
             metrics.get_sources_running(),
@@ -812,7 +889,7 @@ mod tests {
         let manager = SourceManager::new(vec![create_test_source_details("pg", 1)]);
 
         manager
-            .set_error("pg", "producer setup failed", Some(&metrics))
+            .set_error("pg", 1, "producer setup failed", Some(&metrics))
             .await;
 
         let source = manager.get("pg").expect("source must exist");
@@ -868,7 +945,7 @@ mod tests {
     #[tokio::test]
     async fn should_clear_error_when_status_becomes_running() {
         let manager = SourceManager::new(vec![create_test_source_details("pg", 1)]);
-        manager.set_error("pg", "some error", None).await;
+        manager.set_error("pg", 1, "some error", None).await;
 
         manager
             .update_status("pg", ConnectorStatus::Running, None)
@@ -883,7 +960,7 @@ mod tests {
     async fn should_set_error_status_and_message() {
         let manager = SourceManager::new(vec![create_test_source_details("pg", 1)]);
 
-        manager.set_error("pg", "connection failed", None).await;
+        manager.set_error("pg", 1, "connection failed", None).await;
 
         let source = manager.get("pg").unwrap();
         let details = source.lock().await;
@@ -897,7 +974,7 @@ mod tests {
         details.info.status = ConnectorStatus::Stopping;
         let manager = SourceManager::new(vec![details]);
 
-        manager.recover_from_error("pg", None).await;
+        manager.recover_from_error("pg", 1, None).await;
 
         let source = manager.get("pg").unwrap();
         let details = source.lock().await;
@@ -907,9 +984,9 @@ mod tests {
     #[tokio::test]
     async fn recover_from_error_should_restore_running_status_and_clear_error() {
         let manager = SourceManager::new(vec![create_test_source_details("pg", 1)]);
-        manager.set_error("pg", "connection failed", None).await;
+        manager.set_error("pg", 1, "connection failed", None).await;
 
-        manager.recover_from_error("pg", None).await;
+        manager.recover_from_error("pg", 1, None).await;
 
         let source = manager.get("pg").unwrap();
         let details = source.lock().await;
@@ -947,6 +1024,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn given_a_stopping_source_when_an_error_is_set_should_stay_stopping() {
+        let metrics = Arc::new(Metrics::init());
+        let mut details = create_test_source_details("pg", 1);
+        details.info.status = ConnectorStatus::Stopping;
+        let manager = SourceManager::new(vec![details]);
+
+        manager
+            .set_error(
+                "pg",
+                1,
+                "a closing plugin refused the result",
+                Some(&metrics),
+            )
+            .await;
+
+        let source = manager.get("pg").unwrap();
+        let details = source.lock().await;
+        assert_eq!(details.info.status, ConnectorStatus::Stopping);
+        assert!(details.info.last_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn given_a_task_that_reports_running_during_a_stop_when_stopped_should_count_no_running_source()
+     {
+        let metrics = Arc::new(Metrics::init());
+        metrics.increment_sources_running();
+        let manager = Arc::new(SourceManager::new(vec![create_test_source_details(
+            "pg", 1,
+        )]));
+        let source = manager.get("pg").unwrap();
+        let late_running = tokio::spawn({
+            let source = Arc::clone(&source);
+            let metrics = Arc::clone(&metrics);
+            async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                source
+                    .lock()
+                    .await
+                    .apply_status(ConnectorStatus::Running, Some(&metrics));
+            }
+        });
+        source.lock().await.handler_tasks = vec![late_running];
+
+        manager.stop_connector("pg", &metrics).await.unwrap();
+
+        assert_eq!(source.lock().await.info.status, ConnectorStatus::Stopped);
+        assert_eq!(metrics.get_sources_running(), 0);
+    }
+
+    #[tokio::test]
+    async fn given_a_replaced_instance_when_it_reports_should_leave_the_new_instance_alone() {
+        let metrics = Arc::new(Metrics::init());
+        metrics.increment_sources_running();
+        let manager = SourceManager::new(vec![create_test_source_details("pg", 2)]);
+
+        manager
+            .set_error("pg", 1, "Failed to deliver Ack", Some(&metrics))
+            .await;
+        manager.record_drained("pg", 1, Some(&metrics)).await;
+        let report = manager
+            .report_unexpected_stop("pg", 1, "polling stopped", &metrics)
+            .await;
+
+        assert_eq!(report, StopReport::Ignored);
+        let source = manager.get("pg").unwrap();
+        let details = source.lock().await;
+        assert_eq!(details.info.status, ConnectorStatus::Running);
+        assert!(details.info.last_error.is_none());
+        assert_eq!(metrics.get_sources_running(), 1);
+    }
+
+    #[tokio::test]
     async fn stop_should_work_without_container() {
         let metrics = Arc::new(Metrics::init());
         let mut details = create_test_source_details("pg", 1);
@@ -972,7 +1121,7 @@ mod tests {
     #[tokio::test]
     async fn should_clear_error_when_status_becomes_stopped() {
         let manager = SourceManager::new(vec![create_test_source_details("pg", 1)]);
-        manager.set_error("pg", "some error", None).await;
+        manager.set_error("pg", 1, "some error", None).await;
 
         manager
             .update_status("pg", ConnectorStatus::Stopped, None)
@@ -1024,7 +1173,9 @@ mod tests {
     async fn set_error_should_be_noop_for_unknown_key() {
         let manager = SourceManager::new(vec![]);
 
-        manager.set_error("nonexistent", "some error", None).await;
+        manager
+            .set_error("nonexistent", 1, "some error", None)
+            .await;
     }
 
     #[tokio::test]
@@ -1039,7 +1190,7 @@ mod tests {
         metrics.increment_sources_running();
 
         manager
-            .set_error(FAILED_KEY, "first error", Some(&metrics))
+            .set_error(FAILED_KEY, 1, "first error", Some(&metrics))
             .await;
         assert_eq!(
             metrics.get_sources_running(),
@@ -1048,7 +1199,7 @@ mod tests {
         );
 
         manager
-            .set_error(FAILED_KEY, "repeated error", Some(&metrics))
+            .set_error(FAILED_KEY, 1, "repeated error", Some(&metrics))
             .await;
         assert_eq!(
             metrics.get_sources_running(),
@@ -1167,6 +1318,51 @@ mod tests {
             matches!(result, Err(RuntimeError::RestartInProgress(_))),
             "a restart that does not run should not report success, got: {result:?}"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn given_contended_sender_map_when_stopping_should_not_block_tokio_worker() {
+        let plugin_id = u32::MAX - 77;
+        let metrics = Arc::new(Metrics::init());
+        let manager = SourceManager::new(vec![create_test_source_details("contended", plugin_id)]);
+        source::insert_test_sender(plugin_id);
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let guard = source::SOURCE_SENDERS
+                .get(&plugin_id)
+                .expect("sender entry should exist");
+            locked_tx.send(()).expect("signal shard read lock held");
+            let released = release_rx.recv_timeout(Duration::from_secs(1)).is_ok();
+            drop(guard);
+            released
+        });
+        locked_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("holder should acquire shard read lock");
+
+        let releaser = tokio::spawn(async move {
+            // Runs on the sole tokio worker; if stop_connector blocked that worker on
+            // cleanup_sender, this task could not run before the holder's timeout expired.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _released = release_tx.send(());
+        });
+
+        let stop_result = tokio::time::timeout(
+            Duration::from_secs(2),
+            manager.stop_connector("contended", &metrics),
+        )
+        .await
+        .expect("stop_connector must offload cleanup_sender off the tokio worker");
+        assert!(stop_result.is_ok(), "{stop_result:?}");
+        releaser.await.expect("releaser task should finish");
+        let released_by_worker = holder.join().expect("holder thread should finish");
+        assert!(
+            released_by_worker,
+            "the tokio worker stayed blocked during cleanup_sender instead of running sibling tasks"
+        );
+        assert!(!source::SOURCE_SENDERS.contains_key(&plugin_id));
     }
 
     #[tokio::test]

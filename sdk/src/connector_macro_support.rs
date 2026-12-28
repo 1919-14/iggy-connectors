@@ -166,23 +166,6 @@ pub fn close_instance<C>(
     close(&mut instance)
 }
 
-/// Removes the instance registered directly under `id` and closes it with `close`, leaving
-/// reservations untouched while an open still runs.
-pub fn close_unshared_instance<C>(
-    instances: &DashMap<u32, C>,
-    id: u32,
-    has_instance: impl Fn(&C) -> bool,
-    close: impl FnOnce(C) -> i32,
-) -> i32 {
-    // Removed before the close, so a close that panics leaves no dead
-    // instance registered under the id.
-    let Some((_, instance)) = instances.remove_if(&id, |_, instance| has_instance(instance)) else {
-        error!("Connector with ID: {id} is not open and cannot be closed.");
-        return PANIC_FAILURE;
-    };
-    close(instance)
-}
-
 /// Drops the payload of a caught panic under a guard of its own.
 ///
 /// A plugin can panic with a payload whose `Drop` panics, and that second panic would unwind
