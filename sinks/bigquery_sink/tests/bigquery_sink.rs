@@ -762,8 +762,6 @@ async fn given_write_stream_setup_keeps_retrying_should_hit_overall_open_timeout
         panic!("expected InitError, got {result:?}");
     };
     assert_eq!(reason, "opening BigQuery sink timed out after 100ms");
-    assert!(!reason.contains("Last failure:"), "{reason}");
-    assert!(!reason.contains("AppendRows"), "{reason}");
 }
 
 #[tokio::test]
