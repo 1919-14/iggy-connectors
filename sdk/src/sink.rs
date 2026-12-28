@@ -491,7 +491,8 @@ macro_rules! sink_connector {
         use $crate::sink::SinkContainer;
         use std::sync::LazyLock;
 
-        static INSTANCES: LazyLock<DashMap<u32, SinkContainer<$type>>> = LazyLock::new(DashMap::new);
+        static INSTANCES: LazyLock<$crate::connector_macro_support::Instances<SinkContainer<$type>>> =
+            LazyLock::new(DashMap::new);
 
         #[cfg(not(test))]
         #[unsafe(no_mangle)]
@@ -523,9 +524,17 @@ macro_rules! sink_connector {
             log_callback: LogCallback,
             at_least_once: bool,
         ) -> i32 {
-            $crate::connector_macro_support::open_instance(&INSTANCES, id, SinkContainer::new, |container| unsafe {
-                container.open_for_delivery(id, config_ptr, config_len, log_callback, at_least_once, <$type>::new)
-            })
+            $crate::connector_macro_support::open_instance(
+                &INSTANCES,
+                id,
+                $crate::connector_macro_support::new_instance(SinkContainer::new),
+                |container| unsafe {
+                    container
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .open_for_delivery(id, config_ptr, config_len, log_callback, at_least_once, <$type>::new)
+                },
+            )
         }
 
         #[cfg(not(test))]
@@ -540,22 +549,26 @@ macro_rules! sink_connector {
             messages_len: usize,
         ) -> i32 {
             $crate::connector_macro_support::catch_panic("iggy_sink_consume", id, || {
-                let Some(instance) = INSTANCES.get(&id) else {
-                    tracing::error!(
-                        "Sink connector with ID: {id} was not found and consume messages cannot be invoked."
-                    );
-                    return -1;
-                };
-                unsafe {
-                    instance.consume(
-                        topic_meta_ptr,
-                        topic_meta_len,
-                        messages_meta_ptr,
-                        messages_meta_len,
-                        messages_ptr,
-                        messages_len,
-                    )
-                }
+                $crate::connector_macro_support::with_instance(
+                    &INSTANCES,
+                    id,
+                    || {
+                        tracing::error!(
+                            "Sink connector with ID: {id} was not found and consume messages cannot be invoked."
+                        );
+                        -1
+                    },
+                    |instance| unsafe {
+                        instance.consume(
+                            topic_meta_ptr,
+                            topic_meta_len,
+                            messages_meta_ptr,
+                            messages_meta_len,
+                            messages_ptr,
+                            messages_len,
+                        )
+                    },
+                )
             })
         }
 
@@ -563,13 +576,17 @@ macro_rules! sink_connector {
         #[unsafe(no_mangle)]
         extern "C" fn iggy_sink_enable_at_least_once(id: u32, version: u32) -> i32 {
             $crate::connector_macro_support::catch_panic("iggy_sink_enable_at_least_once", id, || {
-                let Some(mut instance) = INSTANCES.get_mut(&id) else {
-                    tracing::error!(
-                        "Sink connector with ID: {id} was not found and at-least-once delivery cannot be enabled."
-                    );
-                    return $crate::sink::SinkCallStatus::DISPATCH_FAILURE;
-                };
-                instance.enable_at_least_once(version)
+                $crate::connector_macro_support::with_instance_mut(
+                    &INSTANCES,
+                    id,
+                    || {
+                        tracing::error!(
+                            "Sink connector with ID: {id} was not found and at-least-once delivery cannot be enabled."
+                        );
+                        $crate::sink::SinkCallStatus::DISPATCH_FAILURE
+                    },
+                    |instance| instance.enable_at_least_once(version),
+                )
             })
         }
 
@@ -583,11 +600,17 @@ macro_rules! sink_connector {
             partitions_len: usize,
         ) -> i32 {
             $crate::connector_macro_support::catch_panic("iggy_sink_flush", id, || {
-                let Some(instance) = INSTANCES.get(&id) else {
-                    tracing::error!("Sink connector with ID: {id} was not found and cannot be flushed.");
-                    return $crate::sink::SinkCallStatus::DISPATCH_FAILURE;
-                };
-                unsafe { instance.flush(topic_meta_ptr, topic_meta_len, partitions_ptr, partitions_len) }
+                $crate::connector_macro_support::with_instance(
+                    &INSTANCES,
+                    id,
+                    || {
+                        tracing::error!("Sink connector with ID: {id} was not found and cannot be flushed.");
+                        $crate::sink::SinkCallStatus::DISPATCH_FAILURE
+                    },
+                    |instance| unsafe {
+                        instance.flush(topic_meta_ptr, topic_meta_len, partitions_ptr, partitions_len)
+                    },
+                )
             })
         }
 
@@ -595,9 +618,16 @@ macro_rules! sink_connector {
         #[unsafe(no_mangle)]
         unsafe extern "C" fn iggy_sink_close(id: u32) -> i32 {
             $crate::connector_macro_support::catch_panic("iggy_sink_close", id, || {
-                $crate::connector_macro_support::close_instance(&INSTANCES, id, SinkContainer::has_instance, |mut instance| unsafe {
-                    instance.close()
-                })
+                $crate::connector_macro_support::close_instance(
+                    &INSTANCES,
+                    id,
+                    SinkContainer::has_instance,
+                    || {
+                        tracing::error!("Sink connector with ID: {id} was not found and cannot be closed.");
+                        -1
+                    },
+                    |instance| unsafe { instance.close() },
+                )
             })
         }
 
@@ -1224,35 +1254,49 @@ mod tests {
     }
 
     fn open_gated(
-        instances: &DashMap<u32, SinkContainer<GatedOpenSink>>,
+        instances: &crate::connector_macro_support::Instances<SinkContainer<GatedOpenSink>>,
         id: u32,
         gate: Option<Arc<OpenGate>>,
     ) -> i32 {
         let config = b"{}";
-        open_instance(instances, id, SinkContainer::new, |container| unsafe {
-            container.open(
-                id,
-                config.as_ptr(),
-                config.len(),
-                ignore_log,
-                |_, _: serde_json::Value| GatedOpenSink { gate },
-            )
-        })
+        open_instance(
+            instances,
+            id,
+            crate::connector_macro_support::new_instance(SinkContainer::new),
+            |container| unsafe {
+                let mut container = container
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                container.open(
+                    id,
+                    config.as_ptr(),
+                    config.len(),
+                    ignore_log,
+                    |_, _: serde_json::Value| GatedOpenSink { gate },
+                )
+            },
+        )
     }
 
-    fn close_open(instances: &DashMap<u32, SinkContainer<GatedOpenSink>>, id: u32) -> i32 {
+    fn close_open(
+        instances: &crate::connector_macro_support::Instances<SinkContainer<GatedOpenSink>>,
+        id: u32,
+    ) -> i32 {
         close_instance(
             instances,
             id,
             SinkContainer::has_instance,
-            |mut instance| unsafe { instance.close() },
+            || PANIC_FAILURE,
+            |instance| unsafe { instance.close() },
         )
     }
 
     #[test]
     fn given_an_open_that_still_runs_when_its_id_is_closed_should_keep_the_reservation() {
         const ID: u32 = 9;
-        let instances = Arc::new(DashMap::<u32, SinkContainer<GatedOpenSink>>::new());
+        let instances = Arc::new(crate::connector_macro_support::Instances::<
+            SinkContainer<GatedOpenSink>,
+        >::new());
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let gate = Arc::new(OpenGate {

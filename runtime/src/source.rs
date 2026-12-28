@@ -44,7 +44,7 @@ use std::{
 use tracing::{debug, error, info, trace, warn};
 
 use crate::benchmark;
-use crate::configs::connectors::SourceConfig;
+use crate::configs::connectors::{SourceConfig, StreamProducerConfig, TransformsConfig};
 use crate::context::RuntimeContext;
 use crate::exactly_once::{ExactlyOnce, ExactlyOnceTarget, StoredState};
 use crate::log::LOG_CALLBACK;
@@ -61,7 +61,7 @@ use crate::{
 use iggy_connector_sdk::api::ConnectorStatus;
 use prometheus_client::metrics::counter::Counter;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::timeout;
 
 const MAX_FAILED_TAIL_RETRIES: u32 = 3;
@@ -379,7 +379,21 @@ async fn initialize_plugin(
     let setup_result = tokio::select! {
         biased;
         () = shutdown_rx.requested() => None,
-        result = setup_source_producer(key, config, iggy_client, stored) => Some(result),
+        result = async {
+            let encoders = stream_encoders(&config.streams).await?;
+            let transforms = load_source_transforms(config.transforms.as_ref()).await?;
+            setup_source_producer(
+                key,
+                config,
+                SourceSettings {
+                    encoders,
+                    transforms,
+                },
+                iggy_client,
+                stored,
+            )
+            .await
+        } => Some(result),
     };
     match setup_result {
         Some(Ok((producer, transforms))) => {
@@ -452,6 +466,106 @@ pub fn init_source(
     }
 }
 
+/// Checks what of the streams, transforms, and schemas of a source needs no connection, so that
+/// a restart can refuse a configuration that cannot start before it stops the running instance.
+/// Returns the stream encoders and transforms, which the restart starts with.
+pub async fn check_source_settings(
+    streams: &[StreamProducerConfig],
+    transforms: Option<&TransformsConfig>,
+) -> Result<SourceSettings, RuntimeError> {
+    if streams.is_empty() {
+        return Err(RuntimeError::InvalidConfiguration(
+            "No streams configured for source".to_owned(),
+        ));
+    }
+    let transforms = load_source_transforms(transforms).await?;
+    for stream in streams {
+        let _: IggyDuration = parse_linger_time(stream)?;
+        let _: Identifier = Identifier::named(&stream.stream).map_err(|error| {
+            RuntimeError::InvalidConfiguration(format!(
+                "Invalid stream name {:?}: {error}",
+                stream.stream
+            ))
+        })?;
+        let _: Identifier = Identifier::named(&stream.topic).map_err(|error| {
+            RuntimeError::InvalidConfiguration(format!(
+                "Invalid topic name {:?} for stream {:?}: {error}",
+                stream.topic, stream.stream
+            ))
+        })?;
+    }
+    let encoders = stream_encoders(streams).await?;
+    Ok(SourceSettings {
+        encoders,
+        transforms,
+    })
+}
+
+/// The encoder of each stream of a source, in the order of its streams.
+pub type StreamEncoders = Vec<Arc<dyn StreamEncoder>>;
+
+/// The validated encoders and transforms built before a source starts.
+pub struct SourceSettings {
+    pub encoders: StreamEncoders,
+    pub transforms: Vec<Arc<dyn Transform>>,
+}
+
+/// Builds the encoder of each of `streams` on the blocking pool, since an Avro encoder reads
+/// its schema file and a slow file would hold the worker, and with it the HTTP API.
+pub async fn stream_encoders(
+    streams: &[StreamProducerConfig],
+) -> Result<StreamEncoders, RuntimeError> {
+    let streams = streams.to_vec();
+    spawn_blocking(move || streams.iter().map(stream_encoder).collect())
+        .await
+        .map_err(|error| {
+            RuntimeError::InvalidConfiguration(format!(
+                "Failed to create the stream encoders: {error}"
+            ))
+        })?
+}
+
+async fn load_source_transforms(
+    transforms_config: Option<&TransformsConfig>,
+) -> Result<Vec<Arc<dyn Transform>>, RuntimeError> {
+    let Some(transforms_config) = transforms_config else {
+        return Ok(Vec::new());
+    };
+    transform::load(transforms_config).await.map_err(|error| {
+        RuntimeError::InvalidConfiguration(format!("Failed to load transforms: {error}"))
+    })
+}
+
+fn parse_linger_time(stream: &StreamProducerConfig) -> Result<IggyDuration, RuntimeError> {
+    IggyDuration::from_str(stream.linger_time.as_deref().unwrap_or("5ms")).map_err(|error| {
+        RuntimeError::InvalidConfiguration(format!("Invalid linger time: {error}"))
+    })
+}
+
+fn stream_encoder(stream: &StreamProducerConfig) -> Result<Arc<dyn StreamEncoder>, RuntimeError> {
+    match stream.schema {
+        Schema::Avro => {
+            let avro_config = AvroEncoderConfig {
+                schema_json: stream.avro_schema_json.clone(),
+                schema_path: stream.avro_schema_path.clone(),
+                ..AvroEncoderConfig::default()
+            };
+            Ok(Arc::new(AvroStreamEncoder::try_new(avro_config).map_err(
+                |error| {
+                    RuntimeError::InvalidConfiguration(format!(
+                        "Failed to create Avro encoder for stream '{}': {error}",
+                        stream.stream
+                    ))
+                },
+            )?))
+        }
+        other
+        @ (Schema::Json | Schema::Raw | Schema::Text | Schema::Proto | Schema::FlatBuffer) => {
+            Ok(other.encoder())
+        }
+    }
+}
+
 /// Returns the last stream's producer with its encoder, and the transforms.
 /// `stored` is the state that init gave the plugin. An exactly-once source starts from it.
 #[expect(
@@ -461,29 +575,23 @@ pub fn init_source(
 pub async fn setup_source_producer(
     key: &str,
     config: &SourceConfig,
+    settings: SourceSettings,
     iggy_client: &IggyClient,
     stored: StoredState,
 ) -> Result<(SourceConnectorProducer, Vec<Arc<dyn Transform>>), RuntimeError> {
-    let transforms = if let Some(transforms_config) = &config.transforms {
-        let loaded = transform::load(transforms_config).map_err(|error| {
-            RuntimeError::InvalidConfiguration(format!("Failed to load transforms: {error}"))
-        })?;
-        for t in &loaded {
-            info!("Loaded transform: {:?} for source: {key}", t.r#type());
-        }
-        loaded
-    } else {
-        vec![]
-    };
+    let SourceSettings {
+        encoders,
+        transforms,
+    } = settings;
+    for t in &transforms {
+        info!("Loaded transform: {:?} for source: {key}", t.r#type());
+    }
 
     let mut last_producer = None;
     let mut last_encoder = None;
     let mut last_target = None;
-    for stream in &config.streams {
-        let linger_time = IggyDuration::from_str(stream.linger_time.as_deref().unwrap_or("5ms"))
-            .map_err(|error| {
-                RuntimeError::InvalidConfiguration(format!("Invalid linger time: {error}"))
-            })?;
+    for (stream, encoder) in config.streams.iter().zip(encoders) {
+        let linger_time = parse_linger_time(stream)?;
         ensure_durable_source_topic(iggy_client, &stream.stream, &stream.topic).await?;
         let batch_length = stream.batch_length.unwrap_or(1000);
         let mut builder = iggy_client
@@ -511,26 +619,6 @@ pub async fn setup_source_producer(
             })
         } else {
             None
-        };
-        let encoder: Arc<dyn StreamEncoder> = match stream.schema {
-            Schema::Avro => {
-                let avro_config = AvroEncoderConfig {
-                    schema_json: stream.avro_schema_json.clone(),
-                    schema_path: stream.avro_schema_path.clone(),
-                    ..AvroEncoderConfig::default()
-                };
-                Arc::new(AvroStreamEncoder::try_new(avro_config).map_err(|error| {
-                    RuntimeError::InvalidConfiguration(format!(
-                        "Failed to create Avro encoder for stream '{}': {error}",
-                        stream.stream
-                    ))
-                })?)
-            }
-            other @ (Schema::Json
-            | Schema::Raw
-            | Schema::Text
-            | Schema::Proto
-            | Schema::FlatBuffer) => other.encoder(),
         };
         last_encoder = Some(encoder);
         last_producer = Some(producer);
@@ -1429,6 +1517,7 @@ mod tests {
     use crate::stream::IggyClients;
     use iggy_common::IggyTimestamp;
     use iggy_connector_sdk::source::SendCallback;
+    use iggy_connector_sdk::transforms::TransformType;
     use secrecy::SecretString;
     use std::cell::Cell;
     use std::collections::VecDeque;
@@ -2391,5 +2480,70 @@ mod tests {
             failed.is_empty(),
             "source must skip container loading after shutdown arrived during checkpoint read"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn given_a_proto_convert_schema_file_that_blocks_when_checking_source_settings_should_leave_the_worker_free()
+     {
+        const BLOCKED_SCHEMA_RELEASE: Duration = Duration::from_secs(2);
+        let directory = tempfile::TempDir::new().expect("a temporary directory");
+        let schema_path = directory.path().join("schema.proto");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&schema_path)
+            .status()
+            .expect("mkfifo should run");
+        assert!(made.success(), "mkfifo should create the pipe");
+        let stream = StreamProducerConfig {
+            stream: "test_stream".to_owned(),
+            topic: "test_topic".to_owned(),
+            ..StreamProducerConfig::default()
+        };
+        let transforms = TransformsConfig {
+            transforms: HashMap::from([(
+                TransformType::ProtoConvert,
+                serde_json::json!({
+                    "enabled": true,
+                    "source_format": "json",
+                    "target_format": "proto",
+                    "schema_path": schema_path,
+                    "include_paths": [directory.path()],
+                    "message_type": "Event",
+                    "preserve_unknown_fields": false,
+                    "conversion_options": {
+                        "validate_messages": true,
+                        "pretty_json": false,
+                        "include_metadata": false,
+                        "type_url_prefix": "type.googleapis.com",
+                        "strict_mode": false
+                    }
+                }),
+            )]),
+        };
+        let check =
+            tokio::spawn(async move { check_source_settings(&[stream], Some(&transforms)).await });
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(BLOCKED_SCHEMA_RELEASE);
+            std::fs::write(
+                &schema_path,
+                "syntax = \"proto3\";\nmessage Event { string id = 1; }\n",
+            )
+            .expect("the proto schema should be written to the pipe");
+        });
+
+        let started = Instant::now();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let waited = started.elapsed();
+
+        assert!(
+            waited < BLOCKED_SCHEMA_RELEASE,
+            "the worker should stay free while proto_convert compiles its schema file, waited {waited:?}"
+        );
+        writer.join().expect("the schema writer should finish");
+        let settings = check
+            .await
+            .expect("the check should finish")
+            .expect("the proto transform should load");
+        assert_eq!(settings.transforms.len(), 1);
     }
 }

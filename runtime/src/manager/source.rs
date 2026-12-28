@@ -23,7 +23,7 @@ use crate::error::RuntimeError;
 use crate::manager::block_in_place_if_multi_thread;
 use crate::metrics::Metrics;
 use crate::plugin_instance::PluginInstanceGuard;
-use crate::source;
+use crate::source::{self, SourceSettings};
 use crate::state::StateStorage;
 use dashmap::DashMap;
 use dlopen2::wrapper::Container;
@@ -37,7 +37,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReport {
@@ -233,6 +233,7 @@ impl SourceManager {
         &self,
         key: &str,
         config: &SourceConfig,
+        settings: SourceSettings,
         iggy_client: &IggyClient,
         metrics: &Arc<Metrics>,
         context: &Arc<RuntimeContext>,
@@ -279,7 +280,7 @@ impl SourceManager {
                 instance_guard.close().await;
                 return Err(RuntimeError::ShuttingDown);
             }
-            result = source::setup_source_producer(key, config, iggy_client, stored) => match result {
+            result = source::setup_source_producer(key, config, settings, iggy_client, stored) => match result {
                 Ok(parts) => parts,
                 Err(error) => {
                     // Awaited rather than left to `drop`, so this error reaches
@@ -357,6 +358,9 @@ impl SourceManager {
         }
     }
 
+    /// Restarts the source with its newest configuration. The configuration is read before the
+    /// running instance stops, so one that is missing leaves that instance running. A start
+    /// that fails after the stop leaves the source in Error with the reason.
     pub async fn restart_connector(
         &self,
         key: &str,
@@ -365,19 +369,15 @@ impl SourceManager {
         metrics: &Arc<Metrics>,
         context: &Arc<RuntimeContext>,
     ) -> Result<(), RuntimeError> {
-        let guard = {
-            let details = self
-                .get(key)
-                .ok_or_else(|| RuntimeError::SourceNotFound(key.to_string()))?;
-            let details = details.lock().await;
-            details.restart_guard.clone()
-        };
+        let details = self
+            .get(key)
+            .ok_or_else(|| RuntimeError::SourceNotFound(key.to_string()))?;
+        let guard = details.lock().await.restart_guard.clone();
         let Ok(_lock) = guard.try_lock() else {
             if context.is_shutting_down() {
                 return Err(RuntimeError::ShuttingDown);
             }
-            info!("Restart already in progress for source connector: {key}, skipping.");
-            return Ok(());
+            return Err(RuntimeError::RestartInProgress(key.to_owned()));
         };
         // The shutdown takes this guard for each connector that it stops, so a restart that
         // holds the guard and finds no shutdown yet starts its instance before that stop.
@@ -385,35 +385,54 @@ impl SourceManager {
             return Err(RuntimeError::ShuttingDown);
         }
 
-        info!("Restarting source connector: {key}");
         // Resolved before the stop, so a failed lookup leaves the connector running.
         let config = tokio::select! {
             biased;
             () = context.shutdown_requested() => return Err(RuntimeError::ShuttingDown),
-            config = config_provider.get_source_config(key, None) => config
-                .map_err(|e| RuntimeError::InvalidConfiguration(e.to_string()))?
+            config = config_provider.get_source_config(key, None) => config?
                 .ok_or_else(|| RuntimeError::SourceNotFound(key.to_string()))?,
         };
-        if config.enabled {
-            let has_container = {
-                let details = self
-                    .get(key)
-                    .ok_or_else(|| RuntimeError::SourceNotFound(key.to_string()))?;
-                details.lock().await.container.is_some()
+        let settings = if config.enabled {
+            let settings = tokio::select! {
+                biased;
+                () = context.shutdown_requested() => return Err(RuntimeError::ShuttingDown),
+                settings = source::check_source_settings(&config.streams, config.transforms.as_ref()) => settings?,
             };
-            if !has_container {
+            // Without a plugin there is nothing to stop, and the status keeps the reason.
+            if details.lock().await.container.is_none() {
                 return Err(RuntimeError::PluginNotLoaded(key.to_owned()));
             }
-        }
+            Some(settings)
+        } else {
+            None
+        };
+
+        info!("Restarting source connector: {key}");
         self.stop_connector(key, metrics).await?;
-        if !config.enabled {
+        let Some(settings) = settings else {
             self.keep_disabled(key, config).await;
             info!("Source connector: {key} is disabled in its configuration, so it stays stopped.");
             return Ok(());
+        };
+        if context.is_shutting_down() {
+            return Err(RuntimeError::ShuttingDown);
         }
 
-        self.start_connector(key, &config, iggy_client, metrics, context)
-            .await?;
+        if let Err(error) = self
+            .start_connector(key, &config, settings, iggy_client, metrics, context)
+            .await
+        {
+            if matches!(error, RuntimeError::ShuttingDown) {
+                return Err(error);
+            }
+            let reason = error.to_string();
+            error!("Failed to restart source connector: {key}. {reason}");
+            details.lock().await.record_error(&reason, Some(metrics));
+            return Err(RuntimeError::ConnectorStartFailed {
+                key: key.to_owned(),
+                reason,
+            });
+        }
         info!("Source connector: {key} restarted successfully.");
         Ok(())
     }
@@ -528,11 +547,19 @@ impl fmt::Debug for SourceDetails {
 )]
 mod tests {
     use super::*;
-    use crate::configs::connectors::SourceConfig;
     use crate::configs::connectors::local_provider::LocalConnectorsConfigProvider;
+    use crate::configs::connectors::{
+        ConnectorKey, CreateSourceConfig, SourceConfig, StreamProducerConfig, TransformsConfig,
+    };
     use crate::configs::runtime::{ConnectorsRuntimeConfig, HttpStateConfig};
+    use crate::context::test_support::test_context;
+    use crate::manager::test_support::UnreachableConfigProvider;
     use crate::state::{HttpStateFactory, StateStorageFactory};
     use crate::stream::IggyClients;
+    use iggy_connector_sdk::Schema;
+    use iggy_connector_sdk::transforms::TransformType;
+    use std::str::FromStr;
+    use tempfile::TempDir;
     use tokio::net::TcpListener;
     use tokio::sync::watch;
 
@@ -1040,6 +1067,166 @@ mod tests {
         );
     }
 
+    fn source_stream(stream: &str, topic: &str) -> StreamProducerConfig {
+        StreamProducerConfig {
+            stream: stream.to_owned(),
+            topic: topic.to_owned(),
+            ..Default::default()
+        }
+    }
+
+    fn source_config(enabled: bool, streams: Vec<StreamProducerConfig>) -> CreateSourceConfig {
+        CreateSourceConfig {
+            enabled,
+            name: "test source".to_owned(),
+            path: "/path/to/test".to_owned(),
+            streams,
+            ..Default::default()
+        }
+    }
+
+    async fn publish_config(context: &RuntimeContext, key: &str, config: CreateSourceConfig) {
+        let key = ConnectorKey::from_str(key).expect("a valid connector key");
+        let _: SourceConfig = context
+            .config_provider
+            .create_source_config(&key, config)
+            .await
+            .expect("the configuration should be written");
+    }
+
+    /// Writes an enabled configuration for the source `key` as its next version.
+    async fn publish_enabled_config(context: &RuntimeContext, key: &str) {
+        publish_config(
+            context,
+            key,
+            source_config(true, vec![source_stream("test_stream", "test_topic")]),
+        )
+        .await;
+    }
+
+    async fn restart(context: &Arc<RuntimeContext>, key: &str) -> Result<(), RuntimeError> {
+        context
+            .sources
+            .restart_connector(
+                key,
+                context.config_provider.as_ref(),
+                &context.iggy_clients.producer,
+                &context.metrics,
+                context,
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn given_a_source_whose_plugin_did_not_load_when_restarted_should_keep_its_error() {
+        const LOAD_ERROR: &str = "Failed to resolve plugin path";
+        let directory = TempDir::new().expect("a temporary directory");
+        let mut details = create_test_source_details("pg", 1);
+        details.info.status = ConnectorStatus::Error;
+        details.info.last_error = Some(ConnectorError::new(LOAD_ERROR));
+        let context = test_context(vec![], vec![details], directory.path()).await;
+        publish_enabled_config(&context, "pg").await;
+
+        let result = restart(&context, "pg").await;
+
+        assert!(
+            matches!(result, Err(RuntimeError::PluginNotLoaded(_))),
+            "got: {result:?}"
+        );
+        let info = context.sources.get_all().await.remove(0);
+        assert_eq!(info.status, ConnectorStatus::Error);
+        assert_eq!(
+            info.last_error.map(|error| error.message).as_deref(),
+            Some(LOAD_ERROR),
+            "the restart should keep the reason that the plugin did not load"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_a_restart_in_progress_when_restarted_again_should_refuse_it() {
+        let directory = TempDir::new().expect("a temporary directory");
+        let context = test_context(
+            vec![],
+            vec![create_test_source_details("pg", 1)],
+            directory.path(),
+        )
+        .await;
+        let guard = context
+            .sources
+            .get("pg")
+            .expect("the source should exist")
+            .lock()
+            .await
+            .restart_guard
+            .clone();
+        let _restarting = guard.lock().await;
+
+        let result = restart(&context, "pg").await;
+
+        assert!(
+            matches!(result, Err(RuntimeError::RestartInProgress(_))),
+            "a restart that does not run should not report success, got: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_a_running_source_when_restarted_with_a_config_that_cannot_start_should_keep_it_running()
+     {
+        let directory = TempDir::new().expect("a temporary directory");
+        let mut details = create_test_source_details("pg", 1);
+        details.handler_tasks = vec![tokio::spawn(std::future::pending())];
+        let context = test_context(vec![], vec![details], directory.path()).await;
+        context.metrics.increment_sources_running();
+
+        let invalid_configs = [
+            source_config(true, vec![]),
+            source_config(
+                true,
+                vec![StreamProducerConfig {
+                    linger_time: Some("not_a_duration".to_owned()),
+                    ..source_stream("test_stream", "test_topic")
+                }],
+            ),
+            source_config(true, vec![source_stream("", "test_topic")]),
+            source_config(true, vec![source_stream("test_stream", "")]),
+            source_config(
+                true,
+                vec![StreamProducerConfig {
+                    schema: Schema::Avro,
+                    avro_schema_json: Some("{invalid avro".to_owned()),
+                    ..source_stream("test_stream", "test_topic")
+                }],
+            ),
+            CreateSourceConfig {
+                transforms: Some(TransformsConfig {
+                    transforms: HashMap::from([(
+                        TransformType::AddFields,
+                        serde_json::json!({"enabled": "not_a_bool"}),
+                    )]),
+                }),
+                ..source_config(true, vec![source_stream("test_stream", "test_topic")])
+            },
+        ];
+
+        for invalid in invalid_configs {
+            publish_config(&context, "pg", invalid).await;
+            let result = restart(&context, "pg").await;
+
+            assert!(
+                matches!(result, Err(RuntimeError::InvalidConfiguration(_))),
+                "the restart should refuse the configuration before stopping, got: {result:?}"
+            );
+            let details = context.sources.get("pg").expect("the source should exist");
+            let details = details.lock().await;
+            assert_eq!(details.info.status, ConnectorStatus::Running);
+            assert!(
+                details.handler_tasks.iter().all(|task| !task.is_finished()),
+                "the running source task should not be stopped"
+            );
+        }
+        assert_eq!(context.metrics.get_sources_running(), 1);
+    }
+
     #[tokio::test]
     async fn given_restart_disabling_source_when_kept_disabled_should_update_name_and_format() {
         let manager = SourceManager::new(vec![create_test_source_details("pg", 1)]);
@@ -1064,17 +1251,7 @@ mod tests {
     #[tokio::test]
     async fn given_source_with_startup_error_and_no_plugin_when_restarted_enabled_should_preserve_error()
      {
-        struct NoopStateFactory;
-        impl StateStorageFactory for NoopStateFactory {
-            fn storage_for(
-                &self,
-                _connector_key: &str,
-            ) -> Result<crate::state::StateStorage, RuntimeError> {
-                Err(RuntimeError::InvalidConfiguration("unused".to_owned()))
-            }
-        }
-
-        let dir = tempfile::TempDir::new().expect("temp dir should be created");
+        let dir = TempDir::new().expect("temp dir should be created");
         std::fs::write(
             dir.path().join("source_bad_0.toml"),
             r#"
@@ -1084,49 +1261,34 @@ enabled = true
 version = 0
 name = "Bad Source"
 path = "unused"
-streams = []
+
+[[streams]]
+stream = "events"
+topic = "orders"
+schema = "json"
 "#,
         )
         .expect("write source config");
-        let provider = LocalConnectorsConfigProvider::new(dir.path().to_str().expect("utf8 path"))
-            .init()
-            .await
-            .expect("provider should init");
 
         let mut details = create_test_source_details("bad", 1);
         details.container = None;
         details.info.status = ConnectorStatus::Error;
         details.info.last_error = Some(ConnectorError::new("incompatible interface version"));
-        let manager = SourceManager::new(vec![details]);
+        let context = test_context(vec![], vec![details], dir.path()).await;
 
-        let metrics = Arc::new(Metrics::init());
-        let client = IggyClient::default();
-        let context = Arc::new(RuntimeContext {
-            sinks: crate::manager::sink::SinkManager::new(vec![]),
-            sources: SourceManager::new(vec![]),
-            api_key: secrecy::SecretString::from(String::new()),
-            config_provider: Arc::new(
-                LocalConnectorsConfigProvider::new(dir.path().to_str().expect("utf8 path"))
-                    .init()
-                    .await
-                    .expect("provider should init"),
-            ),
-            metrics: Arc::clone(&metrics),
-            start_time: iggy_common::IggyTimestamp::now(),
-            iggy_clients: Arc::new(IggyClients {
-                producer: IggyClient::default(),
-                config: ConnectorsRuntimeConfig::default().iggy,
-            }),
-            state_factory: Arc::new(NoopStateFactory),
-            shutting_down: watch::Sender::new(false),
-        });
-
-        let result = manager
-            .restart_connector("bad", &provider, &client, &metrics, &context)
+        let result = context
+            .sources
+            .restart_connector(
+                "bad",
+                context.config_provider.as_ref(),
+                &context.iggy_clients.producer,
+                &context.metrics,
+                &context,
+            )
             .await;
 
         assert!(matches!(result, Err(RuntimeError::PluginNotLoaded(_))));
-        let details = manager.get("bad").expect("source must exist");
+        let details = context.sources.get("bad").expect("source must exist");
         let details = details.lock().await;
         assert_eq!(details.info.status, ConnectorStatus::Error);
         assert_eq!(
@@ -1137,6 +1299,38 @@ streams = []
                 .map(|err| err.message.as_str()),
             Some("incompatible interface version")
         );
+    }
+
+    #[tokio::test]
+    async fn given_an_unreachable_config_provider_when_restarting_source_should_return_provider_error_unchanged()
+     {
+        let directory = TempDir::new().expect("a temporary directory");
+        let mut details = create_test_source_details("pg", 1);
+        details.handler_tasks = vec![tokio::spawn(std::future::pending())];
+        let context = test_context(vec![], vec![details], directory.path()).await;
+        context.metrics.increment_sources_running();
+
+        let result = context
+            .sources
+            .restart_connector(
+                "pg",
+                &UnreachableConfigProvider,
+                &context.iggy_clients.producer,
+                &context.metrics,
+                &context,
+            )
+            .await;
+
+        let error = result.expect_err("unreachable provider should fail the restart");
+        assert!(
+            matches!(error, RuntimeError::HttpRequestFailed(_)),
+            "provider error must not be wrapped as invalid_configuration, got: {error:?}"
+        );
+        assert_eq!(error.as_code(), "http_request_failed");
+        let details = context.sources.get("pg").expect("source must exist");
+        let details = details.lock().await;
+        assert_eq!(details.info.status, ConnectorStatus::Running);
+        assert!(details.handler_tasks.iter().all(|task| !task.is_finished()));
     }
 
     #[tokio::test]

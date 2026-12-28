@@ -946,7 +946,7 @@ macro_rules! source_connector {
         #[unsafe(no_mangle)]
         unsafe extern "C" fn iggy_source_close(id: u32) -> i32 {
             $crate::connector_macro_support::catch_panic("iggy_source_close", id, || {
-                $crate::connector_macro_support::close_instance(&INSTANCES, id, SourceContainer::has_instance, |mut instance| unsafe {
+                $crate::connector_macro_support::close_unshared_instance(&INSTANCES, id, SourceContainer::has_instance, |mut instance| unsafe {
                     instance.close()
                 })
             })
