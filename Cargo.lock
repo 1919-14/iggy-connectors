@@ -103,6 +103,7 @@ checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
  "const-random",
+ "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -3257,7 +3258,7 @@ checksum = "316fdb8da1b8695bbd309533b6e02ed9b690093030d0a2ff8925779408bf605d"
 dependencies = [
  "crossfire-utils",
  "futures-core",
- "parking_lot 0.13.0",
+ "parking_lot 0.12.5",
  "pointers",
  "smallvec",
 ]
@@ -3357,11 +3358,11 @@ dependencies = [
 
 [[package]]
 name = "ctor"
-version = "1.0.14"
+version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea691ed9f36489d087419b8b2ba3ef27d89621380b4178c73e2445a379e4e0f4"
+checksum = "634fddd2efdd9320b175eef51a91fa8c787e76f8f848024daf372cf4fd286392"
 dependencies = [
- "link-section 0.19.4",
+ "link-section 0.19.5",
  "linktime-proc-macro",
 ]
 
@@ -4088,11 +4089,11 @@ dependencies = [
 
 [[package]]
 name = "dtor"
-version = "1.0.7"
+version = "1.0.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "915e80ae7aca23bef767ded8e4a763d0c912c2faaa8bfec1e66d505ebaceb254"
+checksum = "32897cd56adfc21ae7e4d63c7dcd004bf6b0ca7817c9eb2c2ea36850f3fc9a3d"
 dependencies = [
- "link-section 0.19.4",
+ "link-section 0.19.5",
  "linktime-proc-macro",
 ]
 
@@ -4337,7 +4338,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -5737,13 +5738,13 @@ dependencies = [
  "clap",
  "configs",
  "configs_derive",
- "ctor 1.0.14",
+ "ctor 1.0.15",
  "dashmap",
  "derive_more",
  "dirs 7.0.0",
  "dlopen2",
  "dotenvy",
- "dtor 1.0.7",
+ "dtor 1.0.8",
  "figment",
  "flume",
  "futures",
@@ -5881,8 +5882,8 @@ version = "0.3.0"
 dependencies = [
  "async-trait",
  "bytes",
- "ctor 1.0.14",
- "dtor 1.0.7",
+ "ctor 1.0.15",
+ "dtor 1.0.8",
  "iggy",
  "iggy_common",
  "iggy_connector_sdk",
@@ -5908,10 +5909,10 @@ dependencies = [
  "async-trait",
  "bytes",
  "chrono",
- "ctor 1.0.14",
+ "ctor 1.0.15",
  "dashmap",
  "deltalake",
- "dtor 1.0.7",
+ "dtor 1.0.8",
  "iggy",
  "iggy_common",
  "iggy_connector_sdk",
@@ -5937,8 +5938,8 @@ dependencies = [
  "base64 0.23.1",
  "blake3",
  "bytes",
- "ctor 1.0.14",
- "dtor 1.0.7",
+ "ctor 1.0.15",
+ "dtor 1.0.8",
  "humantime",
  "iggy",
  "iggy_common",
@@ -5966,9 +5967,9 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "bytes",
- "ctor 1.0.14",
+ "ctor 1.0.15",
  "dashmap",
- "dtor 1.0.7",
+ "dtor 1.0.8",
  "elasticsearch",
  "iggy",
  "iggy_common",
@@ -5993,9 +5994,9 @@ name = "iggy_connector_elasticsearch_source"
 version = "0.6.0"
 dependencies = [
  "async-trait",
- "ctor 1.0.14",
+ "ctor 1.0.15",
  "dashmap",
- "dtor 1.0.7",
+ "dtor 1.0.8",
  "elasticsearch",
  "humantime",
  "iggy_common",
@@ -6022,9 +6023,9 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "chrono",
- "ctor 1.0.14",
+ "ctor 1.0.15",
  "dashmap",
- "dtor 1.0.7",
+ "dtor 1.0.8",
  "fluss-rs",
  "futures",
  "humantime",
@@ -6054,8 +6055,8 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "bytes",
- "ctor 1.0.14",
- "dtor 1.0.7",
+ "ctor 1.0.15",
+ "dtor 1.0.8",
  "humantime",
  "iggy",
  "iggy_common",
@@ -6085,9 +6086,9 @@ dependencies = [
  "async-trait",
  "axum",
  "crossfire",
- "ctor 1.0.14",
+ "ctor 1.0.15",
  "dashmap",
- "dtor 1.0.7",
+ "dtor 1.0.8",
  "hex",
  "iggy",
  "iggy_common",
@@ -6117,9 +6118,9 @@ dependencies = [
  "arrow-schema 58.4.2",
  "async-trait",
  "bytes",
- "ctor 1.0.14",
+ "ctor 1.0.15",
  "dashmap",
- "dtor 1.0.7",
+ "dtor 1.0.8",
  "http",
  "humantime",
  "iceberg",
@@ -6153,8 +6154,8 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "bytes",
- "ctor 1.0.14",
- "dtor 1.0.7",
+ "ctor 1.0.15",
+ "dtor 1.0.8",
  "iggy",
  "iggy_common",
  "iggy_connector_sdk",
@@ -6182,9 +6183,9 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "csv",
- "ctor 1.0.14",
+ "ctor 1.0.15",
  "dashmap",
- "dtor 1.0.7",
+ "dtor 1.0.8",
  "iggy_common",
  "iggy_connector_sdk",
  "iggy_connector_testing",
@@ -6210,8 +6211,8 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "bytes",
- "ctor 1.0.14",
- "dtor 1.0.7",
+ "ctor 1.0.15",
+ "dtor 1.0.8",
  "iggy",
  "iggy_common",
  "iggy_connector_sdk",
@@ -6239,8 +6240,8 @@ version = "0.6.0"
 dependencies = [
  "async-trait",
  "bytes",
- "ctor 1.0.14",
- "dtor 1.0.7",
+ "ctor 1.0.15",
+ "dtor 1.0.8",
  "futures",
  "humantime",
  "iggy",
@@ -6265,9 +6266,9 @@ version = "0.6.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
- "ctor 1.0.14",
+ "ctor 1.0.15",
  "dashmap",
- "dtor 1.0.7",
+ "dtor 1.0.8",
  "humantime",
  "iggy_common",
  "iggy_connector_sdk",
@@ -6297,9 +6298,9 @@ dependencies = [
  "base64 0.23.1",
  "blake3",
  "chrono",
- "ctor 1.0.14",
+ "ctor 1.0.15",
  "dashmap",
- "dtor 1.0.7",
+ "dtor 1.0.8",
  "humantime",
  "iggy",
  "iggy_common",
@@ -6329,8 +6330,8 @@ dependencies = [
  "axum-server",
  "base64 0.23.1",
  "bytes",
- "ctor 1.0.14",
- "dtor 1.0.7",
+ "ctor 1.0.15",
+ "dtor 1.0.8",
  "iggy",
  "iggy_common",
  "iggy_connector_sdk",
@@ -6363,9 +6364,9 @@ dependencies = [
  "async-trait",
  "axum",
  "blake3",
- "ctor 1.0.14",
+ "ctor 1.0.15",
  "dashmap",
- "dtor 1.0.7",
+ "dtor 1.0.8",
  "iggy_common",
  "iggy_connector_sdk",
  "integration",
@@ -6393,9 +6394,9 @@ dependencies = [
  "base64 0.23.1",
  "blake3",
  "configs",
- "ctor 1.0.14",
+ "ctor 1.0.15",
  "dashmap",
- "dtor 1.0.7",
+ "dtor 1.0.8",
  "hex",
  "humantime",
  "iggy_common",
@@ -6418,8 +6419,8 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
- "ctor 1.0.14",
- "dtor 1.0.7",
+ "ctor 1.0.15",
+ "dtor 1.0.8",
  "flate2",
  "http",
  "humantime",
@@ -6449,9 +6450,9 @@ version = "0.6.0"
 dependencies = [
  "async-trait",
  "bytes",
- "ctor 1.0.14",
+ "ctor 1.0.15",
  "dashmap",
- "dtor 1.0.7",
+ "dtor 1.0.8",
  "futures",
  "humantime",
  "iggy",
@@ -6477,9 +6478,9 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "chrono",
- "ctor 1.0.14",
+ "ctor 1.0.15",
  "dashmap",
- "dtor 1.0.7",
+ "dtor 1.0.8",
  "futures",
  "hex",
  "humantime",
@@ -6509,8 +6510,8 @@ dependencies = [
  "ahash",
  "async-trait",
  "bytes",
- "ctor 1.0.14",
- "dtor 1.0.7",
+ "ctor 1.0.15",
+ "dtor 1.0.8",
  "humantime",
  "iggy",
  "iggy_common",
@@ -6542,8 +6543,8 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "bytes",
- "ctor 1.0.14",
- "dtor 1.0.7",
+ "ctor 1.0.15",
+ "dtor 1.0.8",
  "humantime",
  "iggy",
  "iggy_common",
@@ -6570,9 +6571,9 @@ version = "0.5.0"
 dependencies = [
  "async-trait",
  "bytes",
- "ctor 1.0.14",
+ "ctor 1.0.15",
  "dashmap",
- "dtor 1.0.7",
+ "dtor 1.0.8",
  "iggy",
  "iggy_common",
  "iggy_connector_sdk",
@@ -6593,9 +6594,9 @@ version = "0.6.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
- "ctor 1.0.14",
+ "ctor 1.0.15",
  "dashmap",
- "dtor 1.0.7",
+ "dtor 1.0.8",
  "futures",
  "humantime",
  "iggy_common",
@@ -6621,9 +6622,9 @@ name = "iggy_connector_random_source"
 version = "0.6.0"
 dependencies = [
  "async-trait",
- "ctor 1.0.14",
+ "ctor 1.0.15",
  "dashmap",
- "dtor 1.0.7",
+ "dtor 1.0.8",
  "humantime",
  "iggy_connector_sdk",
  "iggy_connector_testing",
@@ -6647,8 +6648,8 @@ dependencies = [
  "async-trait",
  "bytes",
  "chrono",
- "ctor 1.0.14",
- "dtor 1.0.7",
+ "ctor 1.0.15",
+ "dtor 1.0.8",
  "futures",
  "hex",
  "humantime",
@@ -6683,9 +6684,9 @@ dependencies = [
  "byte-unit",
  "bytes",
  "chrono",
- "ctor 1.0.14",
+ "ctor 1.0.15",
  "dashmap",
- "dtor 1.0.7",
+ "dtor 1.0.8",
  "flate2",
  "humantime",
  "iggy",
@@ -6772,8 +6773,8 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
- "ctor 1.0.14",
- "dtor 1.0.7",
+ "ctor 1.0.15",
+ "dtor 1.0.8",
  "humantime",
  "iggy",
  "iggy_connector_sdk",
@@ -6796,9 +6797,9 @@ version = "0.6.0"
 dependencies = [
  "async-trait",
  "bytes",
- "ctor 1.0.14",
+ "ctor 1.0.15",
  "dashmap",
- "dtor 1.0.7",
+ "dtor 1.0.8",
  "iggy",
  "iggy_common",
  "iggy_connector_sdk",
@@ -6819,8 +6820,8 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "bytes",
- "ctor 1.0.14",
- "dtor 1.0.7",
+ "ctor 1.0.15",
+ "dtor 1.0.8",
  "iggy",
  "iggy_common",
  "iggy_connector_sdk",
@@ -7075,15 +7076,6 @@ name = "itertools"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2b192c782037fadd9cfa75548310488aabdbf3d2da73885b31bd0abd03351285"
-dependencies = [
- "either",
-]
-
-[[package]]
-name = "itertools"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
 dependencies = [
  "either",
 ]
@@ -7519,9 +7511,9 @@ checksum = "b685d66585d646efe09fec763d796c291049c8b6bf84e04954bffc8748341f0d"
 
 [[package]]
 name = "link-section"
-version = "0.19.4"
+version = "0.19.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d9aae57673c1a235149777a74d152f3210ebd3e3b13346d2cdb6809e566bd3c"
+checksum = "91d3c7928816ab9ebef4682f0ade7e64c74f0ecd50428cef4eeaa5aa62155307"
 
 [[package]]
 name = "linked-hash-map"
@@ -7753,9 +7745,9 @@ checksum = "7ebb8d8732c6a6df3d8f032a82911cfc747e00efb95cc46e8d0acd5b5b88570c"
 
 [[package]]
 name = "meilisearch-index-setting-macro"
-version = "0.33.0"
+version = "0.33.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93b5b21df781c820a9cc387b808d4128cbc164dd28d67ac6ed666a00996f8f15"
+checksum = "e79eb72adcf635fc3eaf69eb092b7b5a45de956aa2d1681a3f98619d76e91c6b"
 dependencies = [
  "convert_case 0.8.0",
  "proc-macro2",
@@ -7766,9 +7758,9 @@ dependencies = [
 
 [[package]]
 name = "meilisearch-sdk"
-version = "0.33.0"
+version = "0.33.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19e6e3646ba2a9a306296c1edf4a050508a408c1b59ca456d9ad4965ec6e91e9"
+checksum = "d900e8da3e8b339e8d80ff5e1518373f53dbac0b1c28152edacc38059d54db79"
 dependencies = [
  "async-trait",
  "bytes",
@@ -8441,7 +8433,7 @@ version = "0.58.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "33dbff14cc9bb085224256d6a81289d2f3202e85b06f408d42534b42162a4231"
 dependencies = [
- "ctor 1.0.14",
+ "ctor 1.0.15",
  "opendal-core",
  "opendal-http-transport-reqwest",
  "opendal-layer-concurrent-limit",
@@ -9179,9 +9171,9 @@ dependencies = [
 
 [[package]]
 name = "pgwire"
-version = "0.43.0"
+version = "0.44.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "458e52c23e4afe5f0667263ffdd15207bcc5b8499cc0fab56967c9f7aa9d509a"
+checksum = "73bc9b957292aad47697d45fd45a72a812d5c0429b201837ca4fd30f967c9336"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -9190,10 +9182,12 @@ dependencies = [
  "derive-new",
  "futures",
  "hex",
+ "ipnet",
  "lazy-regex",
  "md5",
  "pg_interval",
  "postgres-types",
+ "ppp",
  "rand 0.10.5",
  "rust_decimal",
  "rustls-pki-types",
@@ -9470,6 +9464,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958"
 
 [[package]]
+name = "ppp"
+version = "2.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a7a2049cd2570bd67bf0228e86bf850f8ceb5190a345c471d03a909da6049e0"
+dependencies = [
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "ppv-lite86"
 version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9694,7 +9697,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.15.0",
+ "itertools 0.13.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -9907,7 +9910,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -10757,7 +10760,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -10839,7 +10842,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -12262,10 +12265,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -12526,19 +12529,19 @@ dependencies = [
 
 [[package]]
 name = "tokio"
-version = "1.54.2"
+version = "1.55.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
+checksum = "a24fcb985fb3225094813ef0a31bf46ac93c9cae3c875f0930cf111b55c347ec"
 dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot 0.12.5",
+ "parking_lot 0.13.0",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
  "tokio-macros",
- "windows-sys 0.61.2",
+ "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -12735,9 +12738,9 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tonic"
-version = "0.14.10"
+version = "0.14.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4afa42e3e9b8699a6306ba7dc44fb6f276300b0e1ea1a53f6e7a1571575c7673"
+checksum = "1dfb7aff91a5e87d127cd57d64b28c318ecce73f8c494cdfa3dede165eaa5064"
 dependencies = [
  "async-trait",
  "axum",
@@ -12768,9 +12771,9 @@ dependencies = [
 
 [[package]]
 name = "tonic-prost"
-version = "0.14.10"
+version = "0.14.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "661635665bad9a3fe07d971e82b445144a7821a2e30658a8ba42ac16a7018179"
+checksum = "8b9b1c05c69c6c411668895468406dc13fe15785ca349e50d3817ccc24b21dbc"
 dependencies = [
  "bytes",
  "prost",
@@ -13687,7 +13690,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
