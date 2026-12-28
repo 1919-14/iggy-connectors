@@ -22,12 +22,13 @@ use crate::configs::connectors::{
 use crate::context::RuntimeContext;
 use crate::log::LOG_CALLBACK;
 use crate::metrics::{ConnectorType, Metrics, SinkLabels};
+use crate::shutdown::ShutdownSignal;
 use crate::sink_delivery::{self, Delivery};
 use crate::stream::IggyClients;
 use crate::{
     FailedPlugin, PLUGIN_ID, RuntimeError, SinkApi, SinkConnector, SinkConnectorConsumer,
-    SinkConnectorPlugin, SinkConnectorWrapper, close_plugin_instance, resolve_plugin_path,
-    transform,
+    SinkConnectorPlugin, SinkConnectorWrapper, check_plugin_interface, close_plugin_instance,
+    resolve_plugin_path, transform,
 };
 use bytes::Bytes;
 use dlopen2::wrapper::Container;
@@ -69,19 +70,20 @@ const DEFAULT_BATCH_LENGTH: u32 = 1000;
 ///
 /// Only system-level errors that prevent any connector from running are
 /// propagated as `Err`.
-#[expect(
-    clippy::significant_drop_tightening,
-    reason = "The entry owns the loaded library throughout plugin initialization"
-)]
 pub async fn init(
     sink_configs: HashMap<String, SinkConfig>,
     iggy_clients: &IggyClients,
+    shutdown: &ShutdownSignal,
 ) -> Result<(HashMap<String, SinkConnector>, Vec<FailedPlugin>), RuntimeError> {
     let mut sink_connectors: HashMap<String, SinkConnector> = HashMap::new();
     let mut failed_plugins: Vec<FailedPlugin> = Vec::new();
 
     for (key, config) in sink_configs {
         let name = config.name.clone();
+        if shutdown.is_requested() {
+            info!("Shutting down, so sink: {name} ({key}) is not started.");
+            continue;
+        }
         if !config.enabled {
             warn!("Sink: {name} is disabled ({key})");
             continue;
@@ -118,14 +120,9 @@ pub async fn init(
                 entry.into_mut()
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
-                #[expect(
-                    unsafe_code,
-                    reason = "The configured plugin must implement the SDK ABI and remains loaded while callbacks are in use"
-                )]
-                let container = match unsafe { Container::<SinkApi>::load(&path) } {
+                let container = match load_container(&path) {
                     Ok(container) => container,
-                    Err(error) => {
-                        let message = format!("Failed to load sink container from {path}: {error}");
+                    Err(message) => {
                         error!("Sink: {name} ({key}) - {message}");
                         failed_plugins.push(FailedPlugin::new(
                             plugin_id,
@@ -147,12 +144,40 @@ pub async fn init(
                 })
             }
         };
-        let plugin =
-            initialize_plugin(connector, plugin_id, &key, &path, &config, iggy_clients).await;
+        let Some(plugin) = initialize_plugin(
+            connector,
+            plugin_id,
+            &key,
+            &path,
+            &config,
+            iggy_clients,
+            shutdown,
+        )
+        .await
+        else {
+            break;
+        };
         connector.plugins.push(plugin);
     }
 
     Ok((sink_connectors, failed_plugins))
+}
+
+/// Loads the plugin library at `path` and checks the plugin interface version that it reports.
+/// The error is the reason to record against the connector.
+fn load_container(path: &str) -> Result<Container<SinkApi>, String> {
+    #[expect(
+        unsafe_code,
+        reason = "The configured plugin must implement the SDK ABI and remains loaded while callbacks are in use"
+    )]
+    let container = unsafe { Container::<SinkApi>::load(path) }
+        .map_err(|error| format!("Failed to load sink container from {path}: {error}"))?;
+    let reported = container
+        .iggy_sink_interface_version
+        .map(|version| version());
+    check_plugin_interface(ConnectorType::Sink, path, reported)
+        .map_err(|error| error.to_string())?;
+    Ok(container)
 }
 
 async fn initialize_plugin(
@@ -162,7 +187,8 @@ async fn initialize_plugin(
     path: &str,
     config: &SinkConfig,
     iggy_clients: &IggyClients,
-) -> SinkConnectorPlugin {
+    shutdown: &ShutdownSignal,
+) -> Option<SinkConnectorPlugin> {
     let name = &config.name;
     let version = get_plugin_version(&connector.container);
     let init_error = init_sink(
@@ -191,29 +217,35 @@ async fn initialize_plugin(
 
     if let Some(error) = init_error {
         error!("Failed to initialize sink container with name: {name} ({key}). {error}");
-        return plugin;
+        return Some(plugin);
     }
 
-    let enabled = sink_delivery::enable(&connector.container, plugin_id, key, &config.delivery);
-    let setup = async {
-        // A delivery refusal names its own cause, so it is not reported as a consumer failure.
-        let delivery = enabled.map_err(|error| error.to_string())?;
-        let consumers_failed =
-            |error: RuntimeError| format!("Failed to set up sink consumers: {error}");
-        let client = iggy_clients
-            .connect_sink_client()
-            .await
-            .map_err(consumers_failed)?;
-        match setup_sink_consumers(key, config, &client).await {
-            Ok(consumers) => Ok((client, consumers, delivery)),
-            Err(error) => {
-                release_sink_client(client, plugin_id).await;
-                Err(consumers_failed(error))
-            }
-        }
+    let close = connector.container.iggy_sink_close;
+    let close_instance = || {
+        close_plugin_instance(&|id| close(id), ConnectorType::Sink, plugin_id, key);
     };
-    match setup.await {
-        Ok((client, consumers, delivery)) => {
+    let delivery =
+        match sink_delivery::enable(&connector.container, plugin_id, key, &config.delivery) {
+            Ok(delivery) => delivery,
+            Err(error) => {
+                let message = error.to_string();
+                error!("Sink: {name} ({key}) - {message}");
+                close_instance();
+                plugin.error = Some(message);
+                return Some(plugin);
+            }
+        };
+
+    let setup_outcome = connect_and_setup_until_shutdown(
+        shutdown,
+        iggy_clients.connect_sink_client(),
+        |client| async move { setup_sink_consumers(key, config, &client).await },
+        |client| release_sink_client(client, plugin_id),
+    )
+    .await;
+
+    match setup_outcome {
+        SetupOutcome::Ready(client, consumers) => {
             plugin.client = Some(client);
             plugin.delivery = delivery;
             for (consumer, decoder, batch_size, transforms) in consumers {
@@ -227,23 +259,80 @@ async fn initialize_plugin(
             info!(
                 "Sink container with name: {name} ({key}) initialized successfully with ID: {plugin_id}."
             );
+            Some(plugin)
         }
-        Err(message) => {
+        SetupOutcome::Failed(error) => {
+            let message = format!("Failed to set up sink consumers: {error}");
             error!("Sink: {name} ({key}) - {message}");
-
-            let close = connector.container.iggy_sink_close;
-            close_plugin_instance(&|id| close(id), ConnectorType::Sink, plugin_id, key);
+            close_instance();
             plugin.error = Some(message);
+            Some(plugin)
+        }
+        SetupOutcome::Shutdown => {
+            info!(
+                "Shutting down during setup of sink: {name} ({key}); closing plugin instance {plugin_id}."
+            );
+            close_instance();
+            None
         }
     }
-    plugin
 }
 
-pub fn consume(
-    sinks: Vec<SinkConnectorWrapper>,
-    context: &Arc<RuntimeContext>,
-) -> Vec<(String, watch::Sender<()>, Vec<JoinHandle<()>>)> {
-    let mut handles = Vec::new();
+enum SetupOutcome<C, T> {
+    Ready(C, T),
+    Failed(RuntimeError),
+    Shutdown,
+}
+
+async fn connect_and_setup_until_shutdown<
+    C,
+    T,
+    ConnectFut,
+    SetupFn,
+    SetupFut,
+    ReleaseFn,
+    ReleaseFut,
+>(
+    shutdown: &ShutdownSignal,
+    connect: ConnectFut,
+    setup: SetupFn,
+    release: ReleaseFn,
+) -> SetupOutcome<C, T>
+where
+    C: Clone,
+    ConnectFut: Future<Output = Result<C, RuntimeError>>,
+    SetupFn: FnOnce(C) -> SetupFut,
+    SetupFut: Future<Output = Result<T, RuntimeError>>,
+    ReleaseFn: FnOnce(C) -> ReleaseFut,
+    ReleaseFut: Future<Output = ()>,
+{
+    let mut shutdown_rx = shutdown.clone();
+    let client = tokio::select! {
+        biased;
+        () = shutdown_rx.requested() => return SetupOutcome::Shutdown,
+        connected = connect => match connected {
+            Ok(client) => client,
+            Err(error) => return SetupOutcome::Failed(error),
+        },
+    };
+    tokio::select! {
+        biased;
+        () = shutdown_rx.requested() => {
+            release(client).await;
+            SetupOutcome::Shutdown
+        }
+        configured = setup(client.clone()) => match configured {
+            Ok(consumers) => SetupOutcome::Ready(client, consumers),
+            Err(error) => {
+                release(client).await;
+                SetupOutcome::Failed(error)
+            }
+        },
+    }
+}
+
+/// Starts the consume tasks of every sink that started and marks it as Running.
+pub async fn consume(sinks: Vec<SinkConnectorWrapper>, context: &Arc<RuntimeContext>) {
     for sink in sinks {
         for plugin in sink.plugins {
             // Only a sink whose setup failed has no client, and its error says why.
@@ -255,12 +344,20 @@ pub fn consume(
                 );
                 continue;
             };
+            let Some(details) = context.sinks.get(&plugin.key) else {
+                error!(
+                    "Sink connector with ID: {} has no entry for its key: {}. Skipping...",
+                    plugin.id, plugin.key
+                );
+                continue;
+            };
             info!("Starting consume for sink with ID: {}...", plugin.id);
             let consumers = plugin
                 .consumers
                 .into_iter()
                 .map(|c| (c.consumer, c.decoder, c.batch_size, c.transforms))
                 .collect();
+            let mut details = details.lock().await;
             let (shutdown_tx, task_handles) = spawn_consume_tasks(
                 plugin.id,
                 &plugin.key,
@@ -273,10 +370,9 @@ pub fn consume(
                 &context.metrics,
                 context,
             );
-            handles.push((plugin.key, shutdown_tx, task_handles));
+            details.record_running(plugin.id, shutdown_tx, task_handles, &context.metrics);
         }
     }
-    handles
 }
 
 /// Every task holds a reference to the `client` of this start, and the task
@@ -2734,6 +2830,63 @@ mod tests {
         assert!(
             message.contains("max_wait") && message.contains("min_count"),
             "the error must name the settings that replace poll_interval, got: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_hanging_connect_when_shutdown_requested_should_abort_setup_promptly() {
+        let (shutdown_tx, shutdown) = ShutdownSignal::channel();
+        let setup_task = tokio::spawn(async move {
+            connect_and_setup_until_shutdown(
+                &shutdown,
+                std::future::pending::<Result<u32, RuntimeError>>(),
+                |_| async { Ok::<(), RuntimeError>(()) },
+                |_| async {},
+            )
+            .await
+        });
+
+        tokio::task::yield_now().await;
+        let _: bool = shutdown_tx.send_replace(true);
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), setup_task)
+            .await
+            .expect("shutdown must interrupt a hanging sink client connect")
+            .expect("setup task should not panic");
+        assert!(matches!(outcome, SetupOutcome::Shutdown));
+    }
+
+    #[tokio::test]
+    async fn given_hanging_consumer_setup_when_shutdown_requested_should_release_client() {
+        let (shutdown_tx, shutdown) = ShutdownSignal::channel();
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let setup_task = {
+            let released = Arc::clone(&released);
+            tokio::spawn(async move {
+                connect_and_setup_until_shutdown(
+                    &shutdown,
+                    async { Ok::<u32, RuntimeError>(42) },
+                    |_| std::future::pending::<Result<(), RuntimeError>>(),
+                    move |client| async move {
+                        assert_eq!(client, 42);
+                        released.store(true, Ordering::SeqCst);
+                    },
+                )
+                .await
+            })
+        };
+
+        tokio::task::yield_now().await;
+        let _: bool = shutdown_tx.send_replace(true);
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), setup_task)
+            .await
+            .expect("shutdown must interrupt hanging consumer setup")
+            .expect("setup task should not panic");
+        assert!(matches!(outcome, SetupOutcome::Shutdown));
+        assert!(
+            released.load(Ordering::SeqCst),
+            "connected sink client must be released when shutdown interrupts setup"
         );
     }
 }

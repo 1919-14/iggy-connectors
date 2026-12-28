@@ -49,11 +49,12 @@ use crate::context::RuntimeContext;
 use crate::exactly_once::{ExactlyOnce, ExactlyOnceTarget, StoredState};
 use crate::log::LOG_CALLBACK;
 use crate::manager::source::StopReport;
-use crate::metrics::SourceLabels;
+use crate::metrics::{ConnectorType, SourceLabels};
 use crate::plugin_instance::PluginInstanceGuard;
+use crate::shutdown::ShutdownSignal;
 use crate::{
     FailedPlugin, PLUGIN_ID, RuntimeError, SourceApi, SourceConnector, SourceConnectorPlugin,
-    SourceConnectorProducer, SourceConnectorWrapper, resolve_plugin_path,
+    SourceConnectorProducer, SourceConnectorWrapper, check_plugin_interface, resolve_plugin_path,
     state::{StateStorage, StateStorageFactory},
     transform,
 };
@@ -108,20 +109,21 @@ extern "C" fn source_stopped(plugin_id: u32, reason: u8) {
 /// enabled source's state: the store is unhealthy, so the process must fail
 /// rather than rewind the source or mint a `FailedPlugin`. Unclassified
 /// state-load failures (the file backend) keep the per-connector path.
-#[expect(
-    clippy::significant_drop_tightening,
-    reason = "The entry owns the loaded library throughout plugin initialization"
-)]
 pub async fn init(
     source_configs: HashMap<String, SourceConfig>,
     iggy_client: &IggyClient,
     state_factory: &Arc<dyn StateStorageFactory>,
+    shutdown: &ShutdownSignal,
 ) -> Result<(HashMap<String, SourceConnector>, Vec<FailedPlugin>), RuntimeError> {
     let mut source_connectors: HashMap<String, SourceConnector> = HashMap::new();
     let mut failed_plugins: Vec<FailedPlugin> = Vec::new();
 
     for (key, config) in source_configs {
         let name = config.name.clone();
+        if shutdown.is_requested() {
+            info!("Shutting down, so source: {name} ({key}) is not started.");
+            continue;
+        }
         if !config.enabled {
             warn!("Source: {name} is disabled ({key})");
             continue;
@@ -153,16 +155,22 @@ pub async fn init(
         );
 
         let state_storage = state_factory.storage_for(&key)?;
-        let Some(stored) = load_plugin_state(
+        let load_outcome = load_plugin_state_until_shutdown(
             &state_storage,
             &key,
             plugin_id,
             &config,
             &mut failed_plugins,
+            shutdown,
         )
-        .await?
-        else {
-            continue;
+        .await?;
+        let stored = match load_outcome {
+            StateLoadOutcome::Loaded(stored) => stored,
+            StateLoadOutcome::Failed => continue,
+            StateLoadOutcome::Shutdown => {
+                info!("Shutting down, so source: {name} ({key}) is not started.");
+                break;
+            }
         };
         let connector = match source_connectors.entry(path.clone()) {
             std::collections::hash_map::Entry::Occupied(entry) => {
@@ -170,15 +178,9 @@ pub async fn init(
                 entry.into_mut()
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
-                #[expect(
-                    unsafe_code,
-                    reason = "The configured plugin must implement the SDK ABI and remains loaded while callbacks are in use"
-                )]
-                let container = match unsafe { Container::<SourceApi>::load(&path) } {
+                let container = match load_container(&path) {
                     Ok(container) => container,
-                    Err(error) => {
-                        let message =
-                            format!("Failed to load source container from {path}: {error}");
+                    Err(message) => {
                         error!("Source: {name} ({key}) - {message}");
                         failed_plugins.push(FailedPlugin::new(
                             plugin_id,
@@ -200,7 +202,7 @@ pub async fn init(
                 })
             }
         };
-        let plugin = initialize_plugin(
+        let Some(plugin) = initialize_plugin(
             connector,
             plugin_id,
             &key,
@@ -208,12 +210,59 @@ pub async fn init(
             &config,
             iggy_client,
             (stored, state_storage),
+            shutdown,
         )
-        .await;
+        .await
+        else {
+            break;
+        };
         connector.plugins.push(plugin);
     }
 
     Ok((source_connectors, failed_plugins))
+}
+
+/// Loads the plugin library at `path` and checks the plugin interface version that it reports.
+/// The error is the reason to record against the connector.
+fn load_container(path: &str) -> Result<Container<SourceApi>, String> {
+    #[expect(
+        unsafe_code,
+        reason = "The configured plugin must implement the SDK ABI and remains loaded while callbacks are in use"
+    )]
+    let container = unsafe { Container::<SourceApi>::load(path) }
+        .map_err(|error| format!("Failed to load source container from {path}: {error}"))?;
+    let reported = container
+        .iggy_source_interface_version
+        .map(|version| version());
+    check_plugin_interface(ConnectorType::Source, path, reported)
+        .map_err(|error| error.to_string())?;
+    Ok(container)
+}
+
+enum StateLoadOutcome {
+    Loaded(StoredState),
+    Failed,
+    Shutdown,
+}
+
+async fn load_plugin_state_until_shutdown(
+    state_storage: &StateStorage,
+    key: &str,
+    plugin_id: u32,
+    config: &SourceConfig,
+    failed_plugins: &mut Vec<FailedPlugin>,
+    shutdown: &ShutdownSignal,
+) -> Result<StateLoadOutcome, RuntimeError> {
+    let mut shutdown_rx = shutdown.clone();
+    let loaded = tokio::select! {
+        biased;
+        () = shutdown_rx.requested() => return Ok(StateLoadOutcome::Shutdown),
+        loaded = load_plugin_state(state_storage, key, plugin_id, config, failed_plugins) => loaded?,
+    };
+    if shutdown.is_requested() {
+        return Ok(StateLoadOutcome::Shutdown);
+    }
+    Ok(loaded.map_or(StateLoadOutcome::Failed, StateLoadOutcome::Loaded))
 }
 
 async fn load_plugin_state(
@@ -288,7 +337,8 @@ async fn initialize_plugin(
     config: &SourceConfig,
     iggy_client: &IggyClient,
     (stored, state_storage): (StoredState, StateStorage),
-) -> SourceConnectorPlugin {
+    shutdown: &ShutdownSignal,
+) -> Option<SourceConnectorPlugin> {
     let name = &config.name;
     let version = get_plugin_version(&connector.container);
     let init_error = init_source(
@@ -317,7 +367,7 @@ async fn initialize_plugin(
 
     if let Some(error) = init_error {
         error!("Source container with name: {name} ({key}) failed to initialize: {error}");
-        return plugin;
+        return Some(plugin);
     }
 
     // A plugin left with `error` set is skipped by `handle`, so nothing
@@ -325,24 +375,38 @@ async fn initialize_plugin(
     let instance_guard =
         PluginInstanceGuard::for_source(connector.container.clone(), plugin_id, key);
 
-    match setup_source_producer(key, config, iggy_client, stored).await {
-        Ok((producer, transforms)) => {
+    let mut shutdown_rx = shutdown.clone();
+    let setup_result = tokio::select! {
+        biased;
+        () = shutdown_rx.requested() => None,
+        result = setup_source_producer(key, config, iggy_client, stored) => Some(result),
+    };
+    match setup_result {
+        Some(Ok((producer, transforms))) => {
             plugin.producer = Some(producer);
             plugin.transforms = transforms;
             instance_guard.disarm();
             info!(
                 "Source container with name: {name} ({key}) initialized successfully with ID: {plugin_id}."
             );
+            Some(plugin)
         }
-        Err(error) => {
+        Some(Err(error)) => {
             let message = format!("Failed to set up source producer: {error}");
             error!("Source: {name} ({key}) - {message}");
             instance_guard.close().await;
 
             plugin.error = Some(message);
+            Some(plugin)
+        }
+        None => {
+            info!(
+                "Shutting down during setup of source: {name} ({key}); closing plugin instance {plugin_id}."
+            );
+            instance_guard.close().await;
+            None
         }
     }
-    plugin
 }
 
 #[expect(
@@ -1361,7 +1425,7 @@ mod tests {
     use crate::manager::sink::SinkManager;
     use crate::manager::source::{SourceDetails, SourceInfo, SourceManager};
     use crate::metrics::Metrics;
-    use crate::state::FileStateFactory;
+    use crate::state::{FileStateFactory, HttpStateFactory};
     use crate::stream::IggyClients;
     use iggy_common::IggyTimestamp;
     use iggy_connector_sdk::source::SendCallback;
@@ -1371,6 +1435,9 @@ mod tests {
     use std::future::{Ready, ready};
     use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::watch;
 
     static TEST_PLUGIN_ID: AtomicU32 = AtomicU32::new(u32::MAX / 2);
     static HANDLE_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -1447,6 +1514,7 @@ mod tests {
                 },
                 handler_tasks: vec![],
                 container: None,
+                instance: None,
                 restart_guard: Arc::new(tokio::sync::Mutex::new(())),
             }]),
             api_key: SecretString::from("test".to_string()),
@@ -1458,6 +1526,7 @@ mod tests {
                 config: IggyConfig::default(),
             }),
             state_factory,
+            shutting_down: watch::Sender::new(false),
         });
         (context, state_storage, producer)
     }
@@ -2258,5 +2327,69 @@ mod tests {
             assert_eq!(result, Ok(()));
             assert_eq!(attempts, [vec![1, 2, 3]]);
         });
+    }
+
+    #[tokio::test]
+    async fn given_shutdown_during_checkpoint_read_when_initializing_sources_should_skip_opening() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind state server");
+        let addr = listener.local_addr().expect("local addr");
+        let (shutdown_tx, shutdown) = ShutdownSignal::channel();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept request");
+            let mut buf = [0u8; 1024];
+            let _bytes = stream.read(&mut buf).await.expect("read request");
+            // Signal shutdown while the HTTP checkpoint read is in flight, then
+            // reply 404 so load_plugin_state completes right as shutdown is set.
+            let _: bool = shutdown_tx.send_replace(true);
+            stream
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .expect("write 404");
+        });
+
+        let http_config = crate::configs::runtime::HttpStateConfig {
+            url: format!("http://{addr}/state"),
+            ..Default::default()
+        };
+        let factory: Arc<dyn StateStorageFactory> =
+            Arc::new(HttpStateFactory::new(&http_config).expect("http state factory"));
+        let dir = tempfile::TempDir::new().expect("temp dir should be created");
+        // An existing non-library file passes `resolve_plugin_path`, so if
+        // `source::init` fails to re-check shutdown after the checkpoint read,
+        // it reaches `load_container` and pushes a `FailedPlugin`.
+        let fake_plugin = dir.path().join("fake_source.so");
+        std::fs::write(&fake_plugin, b"not a shared library").expect("write fake plugin");
+
+        let mut source_configs = HashMap::new();
+        let _: Option<_> = source_configs.insert(
+            "random".to_owned(),
+            SourceConfig {
+                key: "random".to_owned(),
+                enabled: true,
+                name: "Random Source".to_owned(),
+                path: fake_plugin.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+        );
+
+        let (connectors, failed) =
+            init(source_configs, &IggyClient::default(), &factory, &shutdown)
+                .await
+                .expect("source init should return cleanly on shutdown");
+        server.await.expect("state server task");
+
+        assert!(
+            connectors.is_empty(),
+            "source must not be opened after shutdown arrived during checkpoint read"
+        );
+        assert!(
+            failed.is_empty(),
+            "source must skip container loading after shutdown arrived during checkpoint read"
+        );
     }
 }

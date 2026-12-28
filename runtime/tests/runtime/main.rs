@@ -29,9 +29,13 @@
 
 mod benchmark;
 mod config_versions;
+mod connector_enabled;
 mod error_isolation;
 mod http_state;
+mod runtime_process;
 mod schema_tagging;
+#[cfg(unix)]
+mod shutdown;
 mod sink_clients;
 
 integration::install_log_capture!();

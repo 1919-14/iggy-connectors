@@ -20,11 +20,13 @@
     reason = "This FFI adapter borrows plugin buffers only for the duration of a call under the documented pointer contracts"
 )]
 
+use crate::connector_macro_support::{drop_panic_payload, panic_message};
 use crate::log::{LogCallback, init_plugin_logging};
 use crate::retry::exponential_backoff;
 use crate::{ConnectorState, ProducedMessages, Source, get_runtime};
 use serde::de::DeserializeOwned;
 use std::num::NonZeroU32;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError,
     atomic::{AtomicBool, AtomicU32, Ordering},
@@ -261,6 +263,14 @@ impl<T: Source + std::fmt::Debug + 'static> SourceContainer<T> {
         }
     }
 
+    /// Whether the container holds a source instance. A reservation whose open still runs holds
+    /// none. An open that the plugin rejected can still leave its instance here, so this does not
+    /// tell whether the open succeeded.
+    #[must_use]
+    pub const fn has_instance(&self) -> bool {
+        self.source.is_some()
+    }
+
     /// # Safety
     /// Do not copy the configuration pointer
     #[expect(
@@ -323,6 +333,9 @@ impl<T: Source + std::fmt::Debug + 'static> SourceContainer<T> {
         }
     }
 
+    /// Returns 0 after a clean close, 1 when the source's own `close` failed and -1 for an
+    /// instance that was never opened or that something else still holds.
+    ///
     /// # Safety
     /// This is safe to invoke
     pub unsafe fn close(&mut self) -> i32 {
@@ -352,16 +365,19 @@ impl<T: Source + std::fmt::Debug + 'static> SourceContainer<T> {
             return -1;
         };
 
-        runtime.block_on(async {
-            if let Err(err) = source.close().await {
+        match runtime.block_on(source.close()) {
+            Ok(()) => {
+                info!("Closed source connector with ID: {}", self.id);
+                0
+            }
+            Err(err) => {
                 error!(
                     "Failed to close source connector with ID: {}. {err}",
                     self.id
                 );
+                1
             }
-        });
-        info!("Closed source connector with ID: {}", self.id);
-        0
+        }
     }
 
     /// # Safety
@@ -374,6 +390,15 @@ impl<T: Source + std::fmt::Debug + 'static> SourceContainer<T> {
             );
             return -1;
         };
+        if self.task.is_some() {
+            // A second poll task would share the pending batch of the first,
+            // so batch results could reach the wrong batch.
+            error!(
+                "Source connector with ID: {} is already started - cannot handle it again.",
+                self.id
+            );
+            return -1;
+        }
 
         let runtime = get_runtime();
         let (shutdown_tx, shutdown_rx) = watch::channel(());
@@ -663,13 +688,26 @@ where
         return -1;
     }
 
-    let completion = get_runtime().block_on(apply_batch_result(
-        source,
-        consecutive_nacks,
-        result,
-        plugin_id,
-        max_consecutive_nacks,
-    ));
+    // The batch stays pending until it is taken below, so a panic of the
+    // hook must still reach that step, or the poll task and with it `close`
+    // wait for this result forever.
+    let completion = catch_unwind(AssertUnwindSafe(|| {
+        get_runtime().block_on(apply_batch_result(
+            source,
+            consecutive_nacks,
+            result,
+            plugin_id,
+            max_consecutive_nacks,
+        ))
+    }))
+    .unwrap_or_else(|payload| {
+        error!(
+            "Failed to process {result:?} for source connector with ID: {plugin_id}, the source panicked: {}",
+            panic_message(payload.as_ref())
+        );
+        drop_panic_payload(payload);
+        BatchCompletion::Stop(SourceStopReason::BatchResultError)
+    });
     let Some(current) = take_pending_batch(pending_batch, batch_id, plugin_id) else {
         return -1;
     };
@@ -829,7 +867,7 @@ macro_rules! source_connector {
             assert_trait::<$type>();
         };
 
-        use dashmap::DashMap;
+        use $crate::connector_macro_support::DashMap;
         use std::sync::LazyLock;
         use $crate::LogCallback;
         use $crate::source::SendCallback;
@@ -849,47 +887,31 @@ macro_rules! source_connector {
             state_len: usize,
             log_callback: LogCallback,
         ) -> i32 {
-            if INSTANCES.contains_key(&id) {
-                // Duplicate id: caller did not close before reopening. Without
-                // this guard the existing entry would be silently overwritten,
-                // discarding any in-flight buffered data and orphaning tasks.
-                return -1;
-            }
-
-            let mut container = SourceContainer::new(id);
-            let result = container.open(
-                id,
-                config_ptr,
-                config_len,
-                state_ptr,
-                state_len,
-                log_callback,
-                <$type>::new,
-            );
-            if result != 0 {
-                // Rolled back rather than registered. `open` stores the
-                // instance on the container whatever it returns, so a failed
-                // one would sit here for the life of the process: the runtime
-                // gets an error back before it has recorded the id, so nothing
-                // outside can name it to close it. Dropping the container is
-                // the rollback, and it releases whatever the plugin took
-                // before it failed.
-                return result;
-            }
-            INSTANCES.insert(id, container);
-            result
+            $crate::connector_macro_support::open_instance(&INSTANCES, id, SourceContainer::new, |container| unsafe {
+                container.open(
+                    id,
+                    config_ptr,
+                    config_len,
+                    state_ptr,
+                    state_len,
+                    log_callback,
+                    <$type>::new,
+                )
+            })
         }
 
         #[cfg(not(test))]
         #[unsafe(no_mangle)]
         unsafe extern "C" fn iggy_source_handle_v2(id: u32, callback: SendCallback) -> i32 {
-            let Some(mut instance) = INSTANCES.get_mut(&id) else {
-                tracing::error!(
-                    "Source connector with ID: {id} was not found and cannot be handled."
-                );
-                return -1;
-            };
-            instance.handle(callback)
+            $crate::connector_macro_support::catch_panic("iggy_source_handle_v2", id, || {
+                let Some(mut instance) = INSTANCES.get_mut(&id) else {
+                    tracing::error!(
+                        "Source connector with ID: {id} was not found and cannot be handled."
+                    );
+                    return -1;
+                };
+                unsafe { instance.handle(callback) }
+            })
         }
 
         #[cfg(not(test))]
@@ -898,37 +920,36 @@ macro_rules! source_connector {
             id: u32,
             callback: SourceStoppedCallback,
         ) -> i32 {
-            let Some(mut instance) = INSTANCES.get_mut(&id) else {
-                return -1;
-            };
-            instance.register_stop_callback(callback)
+            $crate::connector_macro_support::catch_panic("iggy_source_register_stop_callback", id, || {
+                let Some(mut instance) = INSTANCES.get_mut(&id) else {
+                    return -1;
+                };
+                instance.register_stop_callback(callback)
+            })
         }
 
         #[cfg(not(test))]
         #[unsafe(no_mangle)]
         extern "C" fn iggy_source_batch_result(id: u32, batch_id: u64, result: u8) -> i32 {
-            let Some(instance) = INSTANCES.get(&id) else {
-                tracing::error!(
-                    "Source connector with ID: {id} was not found and cannot complete batch {batch_id}."
-                );
-                return -1;
-            };
-            instance.complete_batch(batch_id, result)
+            $crate::connector_macro_support::catch_panic("iggy_source_batch_result", id, || {
+                let Some(instance) = INSTANCES.get(&id) else {
+                    tracing::error!(
+                        "Source connector with ID: {id} was not found and cannot complete batch {batch_id}."
+                    );
+                    return -1;
+                };
+                instance.complete_batch(batch_id, result)
+            })
         }
 
         #[cfg(not(test))]
         #[unsafe(no_mangle)]
         unsafe extern "C" fn iggy_source_close(id: u32) -> i32 {
-            let Some(mut instance) = INSTANCES.get_mut(&id) else {
-                tracing::error!(
-                    "Source connector with ID: {id} was not found and cannot be closed."
-                );
-                return -1;
-            };
-            let result = instance.close();
-            drop(instance);
-            INSTANCES.remove(&id);
-            result
+            $crate::connector_macro_support::catch_panic("iggy_source_close", id, || {
+                $crate::connector_macro_support::close_instance(&INSTANCES, id, SourceContainer::has_instance, |mut instance| unsafe {
+                    instance.close()
+                })
+            })
         }
 
         #[cfg(not(test))]
@@ -936,6 +957,12 @@ macro_rules! source_connector {
         extern "C" fn iggy_source_version() -> *const std::ffi::c_char {
             static VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\0");
             VERSION.as_ptr() as *const std::ffi::c_char
+        }
+
+        #[cfg(not(test))]
+        #[unsafe(no_mangle)]
+        extern "C" fn iggy_source_interface_version() -> u32 {
+            $crate::PLUGIN_INTERFACE_VERSION
         }
     };
 }
@@ -960,6 +987,11 @@ mod tests {
     static CLOSING_NACK_STOP_COUNT: AtomicUsize = AtomicUsize::new(0);
     static PANIC_STOP_COUNT: AtomicUsize = AtomicUsize::new(0);
     static PANIC_STOP_REASON: AtomicU32 = AtomicU32::new(u32::MAX);
+    static RESULT_PANIC_STOP_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static RESULT_PANIC_STOP_REASON: AtomicU32 = AtomicU32::new(u32::MAX);
+    static PAYLOAD_PANIC_STOP_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static PAYLOAD_PANIC_STOP_REASON: AtomicU32 = AtomicU32::new(u32::MAX);
+    static SENT_BATCHES: AtomicUsize = AtomicUsize::new(0);
 
     extern "C" fn record_stop(plugin_id: u32, reason: u8) {
         STOPPED_PLUGIN.store(plugin_id, Ordering::SeqCst);
@@ -990,6 +1022,163 @@ mod tests {
     extern "C" fn record_panic_stop(_: u32, reason: u8) {
         PANIC_STOP_REASON.store(u32::from(reason), Ordering::SeqCst);
         PANIC_STOP_COUNT.fetch_add(1, Ordering::SeqCst);
+    }
+
+    extern "C" fn record_result_panic_stop(_: u32, reason: u8) {
+        RESULT_PANIC_STOP_REASON.store(u32::from(reason), Ordering::SeqCst);
+        RESULT_PANIC_STOP_COUNT.fetch_add(1, Ordering::SeqCst);
+    }
+
+    extern "C" fn record_payload_panic_stop(_: u32, reason: u8) {
+        PAYLOAD_PANIC_STOP_REASON.store(u32::from(reason), Ordering::SeqCst);
+        PAYLOAD_PANIC_STOP_COUNT.fetch_add(1, Ordering::SeqCst);
+    }
+
+    extern "C" fn count_sent_batch(_: u32, _: u64, _: *const u8, _: usize) -> i32 {
+        SENT_BATCHES.fetch_add(1, Ordering::SeqCst);
+        0
+    }
+
+    fn open_test_source(container: &mut SourceContainer<TestSource>, source: TestSource) {
+        let config = b"{}";
+        let id = container.id;
+        let result = unsafe {
+            container.open(
+                id,
+                config.as_ptr(),
+                config.len(),
+                std::ptr::null(),
+                0,
+                ignore_log,
+                |_, _: serde_json::Value, _| source,
+            )
+        };
+        assert_eq!(result, 0, "the test source should open");
+    }
+
+    fn wait_for_pending_batch(container: &SourceContainer<TestSource>, batch_id: u64) {
+        get_runtime().block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while lock_pending_batch(&container.pending_batch)
+                    .as_ref()
+                    .is_none_or(|pending| pending.id != batch_id)
+                {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("source did not send its batch");
+        });
+    }
+
+    #[test]
+    fn given_batch_result_panic_when_completed_should_stop_polling_and_close() {
+        RESULT_PANIC_STOP_COUNT.store(0, Ordering::SeqCst);
+        RESULT_PANIC_STOP_REASON.store(u32::MAX, Ordering::SeqCst);
+        let mut container = SourceContainer::<TestSource>::new(41);
+        open_test_source(
+            &mut container,
+            TestSource {
+                panic_on_batch_result: AtomicBool::new(true),
+                ..TestSource::default()
+            },
+        );
+        assert_eq!(
+            container.register_stop_callback(record_result_panic_stop),
+            0
+        );
+        assert_eq!(unsafe { container.handle(accept_batch) }, 0);
+        wait_for_pending_batch(&container, 1);
+
+        let status = container.complete_batch(1, SourceBatchResult::Ack as u8);
+
+        assert_eq!(status, -1, "a panicking result hook must fail the call");
+        get_runtime().block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while RESULT_PANIC_STOP_COUNT.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the poll task should stop after the panic");
+        });
+        assert_eq!(
+            RESULT_PANIC_STOP_REASON.load(Ordering::SeqCst),
+            SourceStopReason::BatchResultError as u32
+        );
+        assert_eq!(unsafe { container.close() }, 0);
+    }
+
+    #[test]
+    fn given_batch_result_panic_whose_payload_panics_on_drop_should_stop_polling_and_close() {
+        let mut container = SourceContainer::<TestSource>::new(43);
+        open_test_source(
+            &mut container,
+            TestSource {
+                panic_on_batch_result_with_payload_that_panics_on_drop: AtomicBool::new(true),
+                ..TestSource::default()
+            },
+        );
+        assert_eq!(
+            container.register_stop_callback(record_payload_panic_stop),
+            0
+        );
+        assert_eq!(unsafe { container.handle(accept_batch) }, 0);
+        wait_for_pending_batch(&container, 1);
+
+        let status = container.complete_batch(1, SourceBatchResult::Ack as u8);
+
+        assert_eq!(status, -1, "a panicking result hook must fail the call");
+        get_runtime().block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while PAYLOAD_PANIC_STOP_COUNT.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the poll task should get the result and stop");
+        });
+        assert_eq!(
+            PAYLOAD_PANIC_STOP_REASON.load(Ordering::SeqCst),
+            SourceStopReason::BatchResultError as u32
+        );
+        assert_eq!(unsafe { container.close() }, 0);
+    }
+
+    #[test]
+    fn given_a_source_whose_close_fails_when_closed_should_not_report_success() {
+        let mut container = SourceContainer::<TestSource>::new(42);
+        open_test_source(
+            &mut container,
+            TestSource {
+                close_error: Some(crate::Error::Storage("checkpoint failed".to_owned())),
+                ..TestSource::default()
+            },
+        );
+
+        let status = unsafe { container.close() };
+
+        assert_ne!(status, 0, "a failed close must not read as a clean one");
+    }
+
+    #[test]
+    fn given_running_source_when_handled_again_should_refuse_the_second_start() {
+        SENT_BATCHES.store(0, Ordering::SeqCst);
+        let mut container = SourceContainer::<TestSource>::new(43);
+        open_test_source(&mut container, TestSource::default());
+        assert_eq!(unsafe { container.handle(count_sent_batch) }, 0);
+        wait_for_pending_batch(&container, 1);
+
+        let second = unsafe { container.handle(count_sent_batch) };
+        get_runtime().block_on(async { tokio::time::sleep(Duration::from_millis(200)).await });
+
+        assert_eq!(second, -1, "a running source must refuse a second start");
+        assert_eq!(
+            SENT_BATCHES.load(Ordering::SeqCst),
+            1,
+            "only one poll task may send batches"
+        );
+        assert_eq!(unsafe { container.close() }, 0);
     }
 
     #[test]
@@ -1239,6 +1428,9 @@ mod tests {
         results: Mutex<Vec<SourceBatchResult>>,
         fail_batch_result: AtomicBool,
         panic_on_poll: AtomicBool,
+        panic_on_batch_result: AtomicBool,
+        panic_on_batch_result_with_payload_that_panics_on_drop: AtomicBool,
+        close_error: Option<crate::Error>,
         batch_result_delay: Duration,
         batch_policy: BatchPolicy,
         nack_pause: Option<(Arc<Notify>, Arc<Notify>)>,
@@ -1265,6 +1457,13 @@ mod tests {
         }
 
         async fn on_batch_result(&self, result: SourceBatchResult) -> Result<(), crate::Error> {
+            assert!(!self.panic_on_batch_result.load(Ordering::SeqCst));
+            if self
+                .panic_on_batch_result_with_payload_that_panics_on_drop
+                .load(Ordering::SeqCst)
+            {
+                std::panic::panic_any(PanicsOnDrop);
+            }
             if result == SourceBatchResult::Nack
                 && let Some((entered, finish)) = &self.nack_pause
             {
@@ -1287,7 +1486,16 @@ mod tests {
         }
 
         async fn close(&mut self) -> Result<(), crate::Error> {
-            Ok(())
+            self.close_error.clone().map_or(Ok(()), Err)
+        }
+    }
+
+    /// A panic payload whose `Drop` panics again.
+    struct PanicsOnDrop;
+
+    impl Drop for PanicsOnDrop {
+        fn drop(&mut self) {
+            panic!("the panic payload panics while it is dropped");
         }
     }
 
