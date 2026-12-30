@@ -220,6 +220,19 @@ impl FakeBigQuery {
         });
     }
 
+    /// Never answer a `tables.get`.
+    pub fn table_response_hangs(&self) {
+        let mut table = self.state.table.lock().unwrap();
+        table.clear();
+        table.push_back(TableResponse {
+            status: 200,
+            body: String::new(),
+            retry_after: None,
+            truncated: false,
+            hang: true,
+        });
+    }
+
     pub fn fail_get_write_stream(&self, code: Code) {
         *self.state.get_stream_error.lock().unwrap() = Some(code);
     }

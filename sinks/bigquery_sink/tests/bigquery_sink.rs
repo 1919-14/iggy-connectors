@@ -708,6 +708,27 @@ async fn given_table_lookup_keeps_retrying_429_should_include_last_failure_in_op
 }
 
 #[tokio::test]
+async fn given_table_lookup_hangs_on_first_attempt_should_report_plain_timeout() {
+    let fake = FakeBigQuery::start(EVENTS_TABLE).await;
+    fake.table_response_hangs();
+    let mut sink_config = config(&fake, "");
+    sink_config.retry_delay = Some("10ms".into());
+    sink_config.max_retry_delay = Some("20ms".into());
+    sink_config.timeout = Some("200ms".into());
+    let mut sink = BigQuerySink::new(1, sink_config);
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), sink.open())
+        .await
+        .expect("open deadline should finish before the test timeout");
+
+    let Err(Error::InitError(reason)) = result else {
+        panic!("expected InitError, got {result:?}");
+    };
+    assert_eq!(reason, "opening BigQuery sink timed out after 200ms");
+    assert_eq!(fake.table_calls(), 1);
+}
+
+#[tokio::test]
 async fn given_table_lookup_hangs_after_a_retried_failure_should_report_plain_timeout() {
     let fake = FakeBigQuery::start(EVENTS_TABLE).await;
     fake.table_response_then_hang(429, "rate limited");

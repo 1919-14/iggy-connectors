@@ -206,11 +206,16 @@ impl BigQuerySink {
             |error: &TableError| error.is_retryable() && can_wait(error),
             TableError::retry_after,
             || async {
-                last_failure.clear();
+                if !begin_attempt(last_failure, deadline) {
+                    // The startup deadline passed while a backoff sleep was
+                    // overdue. Keep the recorded failure for the timeout error
+                    // and do not start another request.
+                    std::future::pending::<()>().await;
+                }
                 match client.fetch_table().await {
                     Ok(body) => Ok(body),
                     Err(error) => {
-                        last_failure.record(&error);
+                        record_attempt_failure(last_failure, deadline, &error);
                         Err(error)
                     }
                 }
@@ -256,12 +261,14 @@ impl BigQuerySink {
             &stream_context,
             WriteStreamError::is_retryable,
             || async {
-                last_failure.clear();
+                if !begin_attempt(last_failure, deadline) {
+                    std::future::pending::<()>().await;
+                }
                 match client.resolve_write_stream().await {
                     Ok(stream) => Ok(stream),
                     Err(error) => {
                         if !matches!(&error, WriteStreamError::TimedOut(_)) {
-                            last_failure.record(&error);
+                            record_attempt_failure(last_failure, deadline, &error);
                         }
                         Err(error)
                     }
@@ -440,6 +447,28 @@ impl BigQuerySink {
     }
 }
 
+fn startup_deadline_elapsed(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|deadline| Instant::now() >= deadline)
+}
+
+fn begin_attempt(last_failure: &LastFailure, deadline: Option<Instant>) -> bool {
+    if startup_deadline_elapsed(deadline) {
+        return false;
+    }
+    last_failure.clear();
+    true
+}
+
+fn record_attempt_failure(
+    last_failure: &LastFailure,
+    deadline: Option<Instant>,
+    failure: &impl fmt::Display,
+) {
+    if !startup_deadline_elapsed(deadline) {
+        last_failure.record(failure);
+    }
+}
+
 #[derive(Default)]
 struct LastFailure(Mutex<Option<String>>);
 
@@ -501,5 +530,35 @@ mod tests {
             validate_row_errors(vec![(3, "bad".into())], 3),
             Err(Error::PermanentHttpError(_))
         ));
+    }
+
+    #[test]
+    fn given_passed_startup_deadline_should_keep_last_failure() {
+        let last_failure = LastFailure::default();
+        last_failure.record(&"tables.get returned HTTP 429: rate limited");
+        let deadline = Some(Instant::now() - std::time::Duration::from_millis(1));
+
+        assert!(!begin_attempt(&last_failure, deadline));
+        record_attempt_failure(&last_failure, deadline, &"late failure");
+        assert_eq!(
+            last_failure.take().as_deref(),
+            Some("tables.get returned HTTP 429: rate limited")
+        );
+    }
+
+    #[test]
+    fn given_open_startup_deadline_should_clear_and_record_failures() {
+        let last_failure = LastFailure::default();
+        last_failure.record(&"old failure");
+        let deadline = Instant::now().checked_add(std::time::Duration::from_secs(60));
+
+        assert!(begin_attempt(&last_failure, deadline));
+        assert_eq!(last_failure.take(), None);
+        record_attempt_failure(&last_failure, deadline, &"new failure");
+        assert_eq!(last_failure.take().as_deref(), Some("new failure"));
+
+        assert!(begin_attempt(&last_failure, None));
+        record_attempt_failure(&last_failure, None, &"no deadline failure");
+        assert_eq!(last_failure.take().as_deref(), Some("no deadline failure"));
     }
 }
